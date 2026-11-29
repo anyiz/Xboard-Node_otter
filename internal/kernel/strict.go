@@ -38,3 +38,10 @@ func ValidateStrict(cfg config.KernelConfig, nc *model.NodeSpec) error {
 	}
 	return nil
 }
+
+func ValidateProxyDeviceLimit(cfg config.KernelConfig, nc *model.NodeSpec) error {
+	if UsesProxyDeviceLimit(cfg, nc) && cfg.ProxyDeviceLeaseManager == nil {
+		return fmt.Errorf("proxy device limits require a panel lease manager")
+	}
+	return nil
+}

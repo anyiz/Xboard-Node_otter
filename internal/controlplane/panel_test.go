@@ -93,3 +93,26 @@ func TestTranslateWSEventRejectsUnsupportedProtocolForKernel(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+func TestSingleNodeOptionalSourceConfigFromRESTAndWS(t *testing.T) {
+	server := newPanelTestServer(`{"protocol":"vless","network":"tcp","server_port":8388,"optional_proxy_source":true,"proxy_device_limit":true}`)
+	defer server.Close()
+	kcfg := config.KernelConfig{Type: "singbox"}
+	cp := NewPanelControlPlane(config.PanelConfig{URL: server.URL, Token: "token", NodeID: 1}, config.WSConfig{}, kcfg)
+	bootstrap, err := cp.Initial(context.Background(), nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bootstrap.Config.OptionalProxySource || !bootstrap.Config.ProxyDeviceLimit {
+		t.Fatal("REST node configuration lost a PROXY policy flag")
+	}
+	for _, enabled := range []bool{true, false} {
+		event, err := TranslateWSEvent(panelapi.WSEvent{
+			Type:   panelapi.WSEventSyncConfig,
+			Config: &panelapi.NodeConfig{Protocol: "vless", Network: "tcp", ServerPort: 8388, OptionalProxySource: enabled, ProxyDeviceLimit: enabled},
+		}, kcfg)
+		if err != nil || event.Config == nil || event.Config.OptionalProxySource != enabled || event.Config.ProxyDeviceLimit != enabled {
+			t.Fatalf("WS optional flag = %t, event %+v, error %v", enabled, event, err)
+		}
+	}
+}

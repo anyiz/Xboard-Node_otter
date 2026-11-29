@@ -8,8 +8,25 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet"
 	"sync"
 )
+
+func (d *LimitDispatcher) AuthorizeProxyDevice(ctx context.Context) error {
+	admission := internet.ProxyDeviceAdmissionFromContext(ctx)
+	if admission == nil {
+		return nil
+	}
+	si := session.InboundFromContext(ctx)
+	if si == nil || si.User == nil {
+		return devicelease.ErrDenied
+	}
+	d.mu.RLock()
+	uid := d.emailToUID[si.User.Email]
+	credential := d.credentials[si.User.Email]
+	d.mu.RUnlock()
+	return admission.AuthorizeProxyDevice(ctx, uid, credential)
+}
 
 func (d *LimitDispatcher) authorizeStrict(ctx context.Context, dest net.Destination) (*devicelease.Handle, error) {
 	if d.leases == nil {

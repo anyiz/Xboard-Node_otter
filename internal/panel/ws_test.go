@@ -289,3 +289,25 @@ func TestWSClient_UserDeltaEvent(t *testing.T) {
 		t.Errorf("unexpected DeltaUsers: %+v", received[0].DeltaUsers)
 	}
 }
+
+func TestMachineNodeStatusCarriesOptionalSourceClaims(t *testing.T) {
+	client := &WSClient{writeCh: make(chan wsMessage, 1)}
+	client.connected.Store(true)
+	client.SendNodeStatus(16, map[string]interface{}{"optional_proxy_sources": map[int][]string{14: {"198.51.100.5"}}})
+	select {
+	case msg := <-client.writeCh:
+		var data struct {
+			NodeID          int                 `json:"node_id"`
+			OptionalSources map[string][]string `json:"optional_proxy_sources"`
+		}
+		err := json.Unmarshal(msg.Data, &data)
+		if msg.Event != "node.status" || err != nil || data.NodeID != 16 {
+			t.Fatalf("unexpected node status: %v %s %v", msg.Event, msg.Data, err)
+		}
+		if got := data.OptionalSources["14"]; len(got) != 1 || got[0] != "198.51.100.5" {
+			t.Fatalf("optional source was not carried as status telemetry: %+v", data)
+		}
+	default:
+		t.Fatal("node status was not queued")
+	}
+}

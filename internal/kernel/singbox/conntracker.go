@@ -10,12 +10,14 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/listener"
 	"github.com/sagernet/sing/common/buf"
 	singM "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"golang.org/x/time/rate"
 
 	"github.com/cedar2025/xboard-node/internal/devicelease"
+	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
 
@@ -123,11 +125,12 @@ func (u *userStats) aliveIPList() map[string]bool {
 //   - Close callback to decrement IP refcounts
 //   - Per-connection rate limit token accumulation (amortized WaitN)
 type ConnTracker struct {
-	leases  *devicelease.Manager
-	usersMu sync.RWMutex
-	users   map[int]*userStats  // userID → stats
-	uuidMap map[string]int      // UUID → userID (for lookup in RoutedConnection)
-	connMap map[string]net.Conn // connID → conn (only for force-close support)
+	proxySources kernel.ProxySourceReports
+	leases       *devicelease.Manager
+	usersMu      sync.RWMutex
+	users        map[int]*userStats  // userID → stats
+	uuidMap      map[string]int      // UUID → userID (for lookup in RoutedConnection)
+	connMap      map[string]net.Conn // connID → conn (only for force-close support)
 
 	idCounter atomic.Int64
 
@@ -220,7 +223,7 @@ func (t *ConnTracker) RoutedConnection(
 	t.usersMu.RUnlock()
 
 	// Device limit gate-keeping
-	if dlf := t.deviceLimitFunc.Load(); dlf != nil && t.leases == nil {
+	if dlf := t.deviceLimitFunc.Load(); dlf != nil && t.leases == nil && listener.ProxyDeviceAdmissionFromContext(ctx) == nil {
 		if limit, hasLimit := (*dlf)(uuid); hasLimit {
 			if t.checkDeviceGate(us, uid, sourceIP, limit) {
 				nlog.Core().Info("singbox: device limit gate-keep, rejecting connection",
@@ -249,14 +252,15 @@ func (t *ConnTracker) RoutedConnection(
 	}
 
 	return &trackedConn{
-		Conn:     conn,
-		tracker:  t,
-		us:       us,
-		userID:   uid,
-		connID:   connID,
-		sourceIP: sourceIP,
-		limiter:  lim,
-		ctx:      ctx,
+		Conn:               conn,
+		tracker:            t,
+		us:                 us,
+		userID:             uid,
+		connID:             connID,
+		sourceIP:           sourceIP,
+		releaseProxySource: t.proxySources.Track(uid, listener.OptionalProxySource(ctx)),
+		limiter:            lim,
+		ctx:                ctx,
 	}
 }
 
@@ -282,7 +286,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 	t.usersMu.RUnlock()
 
 	// Device limit gate-keeping
-	if dlf := t.deviceLimitFunc.Load(); dlf != nil && t.leases == nil {
+	if dlf := t.deviceLimitFunc.Load(); dlf != nil && listener.ProxyDeviceAdmissionFromContext(ctx) == nil {
 		if limit, hasLimit := (*dlf)(uuid); hasLimit {
 			if t.checkDeviceGate(us, uid, sourceIP, limit) {
 				nlog.Core().Info("singbox: device limit gate-keep, rejecting UDP connection",
@@ -305,14 +309,15 @@ func (t *ConnTracker) RoutedPacketConnection(
 	}
 
 	return &trackedPacketConn{
-		PacketConn: conn,
-		tracker:    t,
-		us:         us,
-		userID:     uid,
-		connID:     connID,
-		sourceIP:   sourceIP,
-		limiter:    lim,
-		ctx:        ctx,
+		PacketConn:         conn,
+		tracker:            t,
+		us:                 us,
+		userID:             uid,
+		connID:             connID,
+		sourceIP:           sourceIP,
+		releaseProxySource: t.proxySources.Track(uid, listener.OptionalProxySource(ctx)),
+		limiter:            lim,
+		ctx:                ctx,
 	}
 }
 
@@ -565,14 +570,15 @@ func (r *RateLimitedReadCloser) Read(b []byte) (int, error) {
 
 type trackedConn struct {
 	net.Conn
-	tracker  *ConnTracker
-	us       *userStats // per-user stats (upload/download atomics + IP tracking)
-	userID   int        // user ID for device tracking
-	connID   string
-	sourceIP string
-	limiter  *rate.Limiter
-	ctx      context.Context
-	closed   atomic.Bool
+	tracker            *ConnTracker
+	us                 *userStats // per-user stats (upload/download atomics + IP tracking)
+	userID             int        // user ID for device tracking
+	connID             string
+	sourceIP           string
+	limiter            *rate.Limiter
+	ctx                context.Context
+	closed             atomic.Bool
+	releaseProxySource func()
 }
 
 func (c *trackedConn) Read(b []byte) (int, error) {
@@ -639,6 +645,9 @@ func (c *trackedConn) Write(b []byte) (int, error) {
 
 func (c *trackedConn) Close() error {
 	if c.closed.CompareAndSwap(false, true) {
+		if c.releaseProxySource != nil {
+			c.releaseProxySource()
+		}
 		if c.us != nil {
 			c.us.removeConn(c.sourceIP)
 		}
@@ -694,14 +703,15 @@ func (c *trackedConn) WriterReplaceable() bool { return true }
 
 type trackedPacketConn struct {
 	N.PacketConn
-	tracker  *ConnTracker
-	us       *userStats
-	userID   int
-	connID   string
-	sourceIP string
-	limiter  *rate.Limiter
-	ctx      context.Context
-	closed   atomic.Bool
+	tracker            *ConnTracker
+	us                 *userStats
+	userID             int
+	connID             string
+	sourceIP           string
+	limiter            *rate.Limiter
+	ctx                context.Context
+	closed             atomic.Bool
+	releaseProxySource func()
 }
 
 func (c *trackedPacketConn) ReadPacket(buffer *buf.Buffer) (singM.Socksaddr, error) {
@@ -762,6 +772,9 @@ func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr
 
 func (c *trackedPacketConn) Close() error {
 	if c.closed.CompareAndSwap(false, true) {
+		if c.releaseProxySource != nil {
+			c.releaseProxySource()
+		}
 		if c.us != nil {
 			c.us.removeConn(c.sourceIP)
 		}

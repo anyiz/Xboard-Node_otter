@@ -2,12 +2,49 @@ package listener
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	pp "github.com/pires/go-proxyproto"
 	"net"
 	"net/netip"
 	"time"
 )
+
+type optionalProxyKey struct{}
+type optionalProxySourceKey struct{}
+type proxyDeviceAdmissionKey struct{}
+
+type ProxyDeviceAdmission interface {
+	AuthorizeProxyDevice(context.Context, int, string) error
+}
+
+func ProxyDeviceAdmissionFromContext(ctx context.Context) ProxyDeviceAdmission {
+	admission, _ := ctx.Value(proxyDeviceAdmissionKey{}).(ProxyDeviceAdmission)
+	return admission
+}
+
+func OptionalProxySource(ctx context.Context) netip.Addr {
+	source, _ := ctx.Value(optionalProxySourceKey{}).(netip.Addr)
+	return source
+}
+
+type optionalProxy struct {
+	port int
+	read func(net.Conn) (net.Conn, netip.Addr, error)
+}
+
+// ContextWithOptionalProxy configures source claim decoding on one TCP port.
+func ContextWithOptionalProxy(ctx context.Context, port int, read func(net.Conn) (net.Conn, netip.Addr, error)) context.Context {
+	return context.WithValue(ctx, optionalProxyKey{}, optionalProxy{port: port, read: read})
+}
+
+func optionalProxyForPort(ctx context.Context, port int) func(net.Conn) (net.Conn, netip.Addr, error) {
+	proxy, _ := ctx.Value(optionalProxyKey{}).(optionalProxy)
+	if proxy.port != port {
+		return nil
+	}
+	return proxy.read
+}
 
 // Parse in each accepted connection's goroutine, never block the accept loop.
 func acceptProxy(conn net.Conn, trusted []string, acceptDirect bool) (net.Conn, error) {

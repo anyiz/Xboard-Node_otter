@@ -75,6 +75,14 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 				settings["network"] = "tcp"
 			}
 		}
+		if kernel.UsesOptionalProxy(kcfg, nc) {
+			// The optional reader keeps both socket addresses unchanged.
+			if stream, ok := inbound["streamSettings"].(M); ok {
+				if sockopt, ok := stream["sockopt"].(M); ok {
+					delete(sockopt, "acceptProxyProtocol")
+				}
+			}
+		}
 		cfg["inbounds"] = []M{inbound}
 	} else {
 		nlog.Core().Warn("xray: unsupported protocol, no inbound configured — node will not accept connections",

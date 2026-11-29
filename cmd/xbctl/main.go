@@ -54,7 +54,7 @@ type fileRootConfig struct {
 	WS        *config.WSConfig   `yaml:"ws,omitempty"`
 	Runtime   *fileRuntimeConfig `yaml:"runtime,omitempty"`
 	Cert      *config.CertConfig `yaml:"cert,omitempty"`
-	Instances []fileInstance      `yaml:"instances,omitempty"`
+	Instances []fileInstance     `yaml:"instances,omitempty"`
 }
 
 type fileInstance struct {
@@ -92,13 +92,16 @@ type fileNodeConfig struct {
 }
 
 type fileKernelConfig struct {
-	Type         string           `yaml:"type"`
-	ConfigDir    string           `yaml:"config_dir"`
-	LogLevel     string           `yaml:"log_level,omitempty"`
-	GeoDataDir   string           `yaml:"geo_data_dir,omitempty"`
-	CustomConfig string           `yaml:"custom_config,omitempty"`
-	CustomRoute  []map[string]any `yaml:"custom_route,omitempty"`
-	CustomOut    []map[string]any `yaml:"custom_outbound,omitempty"`
+	DevicePolicyMode   string           `yaml:"device_policy_mode,omitempty"`
+	StrictDeviceLeases bool             `yaml:"strict_device_leases,omitempty"`
+	TrustedProxies     []string         `yaml:"trusted_proxies,omitempty"`
+	Type               string           `yaml:"type"`
+	ConfigDir          string           `yaml:"config_dir"`
+	LogLevel           string           `yaml:"log_level,omitempty"`
+	GeoDataDir         string           `yaml:"geo_data_dir,omitempty"`
+	CustomConfig       string           `yaml:"custom_config,omitempty"`
+	CustomRoute        []map[string]any `yaml:"custom_route,omitempty"`
+	CustomOut          []map[string]any `yaml:"custom_outbound,omitempty"`
 }
 
 type fileLogConfig struct {
@@ -849,8 +852,13 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 	if p.Log.Level != "" || p.Log.Output != "" {
 		out.Log = &fileLogConfig{Level: p.Log.Level, Output: p.Log.Output}
 	}
-	if p.Kernel.Type != "" || p.Kernel.LogLevel != "" {
-		out.Kernel = &fileKernelConfig{Type: p.Kernel.Type, LogLevel: p.Kernel.LogLevel}
+	if p.Kernel.Type != "" || p.Kernel.LogLevel != "" || p.Kernel.DevicePolicyMode != "" ||
+		p.Kernel.StrictDeviceLeases || len(p.Kernel.TrustedProxies) > 0 {
+		out.Kernel = &fileKernelConfig{
+			Type: p.Kernel.Type, LogLevel: p.Kernel.LogLevel,
+			DevicePolicyMode:   p.Kernel.DevicePolicyMode,
+			StrictDeviceLeases: p.Kernel.StrictDeviceLeases, TrustedProxies: p.Kernel.TrustedProxies,
+		}
 	}
 	if p.Node.PushInterval != 0 || p.Node.PullInterval != 0 || p.Node.TrackInterval != 0 || p.Node.DeviceReportInterval != 0 {
 		out.Node = &fileNodeConfig{
@@ -880,13 +888,16 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 				NodeType: inst.Panel.NodeType,
 			},
 			Kernel: fileKernelConfig{
-				Type:         inst.Kernel.Type,
-				ConfigDir:    inst.Kernel.ConfigDir,
-				LogLevel:     inst.Kernel.LogLevel,
-				GeoDataDir:   inst.Kernel.GeoDataDir,
-				CustomConfig: inst.Kernel.CustomConfig,
-				CustomRoute:  inst.Kernel.CustomRoute,
-				CustomOut:    inst.Kernel.CustomOutbound,
+				DevicePolicyMode:   inst.Kernel.DevicePolicyMode,
+				StrictDeviceLeases: inst.Kernel.StrictDeviceLeases,
+				TrustedProxies:     inst.Kernel.TrustedProxies,
+				Type:               inst.Kernel.Type,
+				ConfigDir:          inst.Kernel.ConfigDir,
+				LogLevel:           inst.Kernel.LogLevel,
+				GeoDataDir:         inst.Kernel.GeoDataDir,
+				CustomConfig:       inst.Kernel.CustomConfig,
+				CustomRoute:        inst.Kernel.CustomRoute,
+				CustomOut:          inst.Kernel.CustomOutbound,
 			},
 			Log: fileLogConfig{
 				Level:  inst.Log.Level,
@@ -1406,6 +1417,9 @@ func runConfigInit(args []string) error {
 	replaced := false
 	for i, existing := range instances {
 		if existing.InstanceID == instanceID {
+			inst.Kernel.DevicePolicyMode = existing.Kernel.DevicePolicyMode
+			inst.Kernel.StrictDeviceLeases = existing.Kernel.StrictDeviceLeases
+			inst.Kernel.TrustedProxies = existing.Kernel.TrustedProxies
 			instances[i] = inst
 			replaced = true
 			break

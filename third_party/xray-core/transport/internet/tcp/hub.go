@@ -3,6 +3,7 @@ package tcp
 import (
 	"context"
 	gotls "crypto/tls"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -18,19 +19,20 @@ import (
 
 // Listener is an internet.Listener that listens for TCP connections.
 type Listener struct {
-	listener      net.Listener
-	tlsConfig     *gotls.Config
-	realityConfig *goreality.Config
-	authConfig    internet.ConnectionAuthenticator
-	config        *Config
-	addConn       internet.ConnHandler
+	listener            net.Listener
+	tlsConfig           *gotls.Config
+	realityConfig       *goreality.Config
+	authConfig          internet.ConnectionAuthenticator
+	config              *Config
+	addConn             internet.ConnHandler
+	readOptionalProxy   internet.OptionalProxyReader
+	handleOptionalProxy internet.OptionalProxyHandler
 }
 
 // ListenTCP creates a new Listener based on configurations.
 func ListenTCP(ctx context.Context, address net.Address, port net.Port, streamSettings *internet.MemoryStreamConfig, handler internet.ConnHandler) (internet.Listener, error) {
-	l := &Listener{
-		addConn: handler,
-	}
+	readOptional, handleOptional := internet.OptionalProxyForPort(ctx, int(port))
+	l := &Listener{addConn: handler, readOptionalProxy: readOptional, handleOptionalProxy: handleOptional}
 	tcpSettings := streamSettings.ProtocolSettings.(*Config)
 	l.config = tcpSettings
 	if l.config != nil {
@@ -114,6 +116,17 @@ func (v *Listener) keepAccepting() {
 		}
 
 		go func() {
+			var claimed netip.Addr
+			if v.readOptionalProxy != nil {
+				wrapped, source, readErr := v.readOptionalProxy(conn)
+				if readErr != nil {
+					conn.Close()
+					errors.LogDebugInner(context.Background(), readErr, "invalid optional PROXY header")
+					return
+				}
+				conn, claimed = wrapped, source
+			}
+			admission, _ := conn.(internet.ProxyDeviceAdmission)
 			if v.tlsConfig != nil {
 				conn = tls.Server(conn, v.tlsConfig)
 			} else if v.realityConfig != nil {
@@ -125,7 +138,11 @@ func (v *Listener) keepAccepting() {
 			if v.authConfig != nil {
 				conn = v.authConfig.Server(conn)
 			}
-			v.addConn(stat.Connection(conn))
+			if v.handleOptionalProxy != nil && (claimed.IsValid() || admission != nil) {
+				v.handleOptionalProxy(conn, claimed, admission)
+			} else {
+				v.addConn(stat.Connection(conn))
+			}
 		}()
 	}
 }

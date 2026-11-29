@@ -2,6 +2,7 @@ package inbound
 
 import (
 	"context"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -59,8 +60,10 @@ func getTProxyType(s *internet.MemoryStreamConfig) internet.SocketConfig_TProxyM
 	return s.SocketSettings.Tproxy
 }
 
-func (w *tcpWorker) callback(conn stat.Connection) {
+func (w *tcpWorker) callback(conn stat.Connection, claimed netip.Addr, admission internet.ProxyDeviceAdmission) {
 	ctx, cancel := context.WithCancel(w.ctx)
+	ctx = internet.ContextWithOptionalProxySource(ctx, claimed)
+	ctx = internet.ContextWithProxyDeviceAdmission(ctx, admission)
 	sid := session.NewID()
 	ctx = c.ContextWithID(ctx, sid)
 
@@ -140,6 +143,11 @@ func (w *tcpWorker) Proxy() proxy.Inbound {
 
 func (w *tcpWorker) Start() error {
 	ctx := context.Background()
+	if read, _ := internet.OptionalProxyForPort(w.ctx, int(w.port)); read != nil {
+		ctx = internet.ContextWithOptionalProxy(ctx, int(w.port), read, func(conn net.Conn, claimed netip.Addr, admission internet.ProxyDeviceAdmission) {
+			go w.callback(conn, claimed, admission)
+		})
+	}
 
 	type HysteriaInboundValidator interface{ HysteriaInboundValidator() *account.Validator }
 	if v, ok := w.proxy.(HysteriaInboundValidator); ok {
@@ -148,7 +156,7 @@ func (w *tcpWorker) Start() error {
 	}
 
 	hub, err := internet.ListenTCP(ctx, w.address, w.port, w.stream, func(conn stat.Connection) {
-		go w.callback(conn)
+		go w.callback(conn, netip.Addr{}, nil)
 	})
 	if err != nil {
 		return errors.New("failed to listen TCP on ", w.port).AtWarning().Base(err)

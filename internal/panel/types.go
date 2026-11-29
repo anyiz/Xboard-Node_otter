@@ -91,7 +91,9 @@ type MachineBaseConfig struct {
 
 // NodeConfig is the response from GET /api/v1/server/UniProxy/config
 type NodeConfig struct {
-	StrictDeviceLeases bool `json:"strict_device_leases"`
+	StrictDeviceLeases  bool `json:"strict_device_leases"`
+	OptionalProxySource bool `json:"optional_proxy_source"`
+	ProxyDeviceLimit    bool `json:"proxy_device_limit"`
 	// NodeID is populated in machine-mode WS events for routing.
 	NodeID          int                    `json:"node_id,omitempty"`
 	Protocol        string                 `json:"protocol"`

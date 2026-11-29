@@ -120,14 +120,16 @@ type WSConfig struct {
 }
 
 type KernelConfig struct {
-	DevicePolicyRevision string               `yaml:"-"`
-	DevicePolicyMode     string               `yaml:"device_policy_mode"` // off, compatible, strict
-	StrictDeviceLeases   bool                 `yaml:"strict_device_leases"`
-	TrustedProxies       []string             `yaml:"trusted_proxies"`
-	LeaseManager         *devicelease.Manager `yaml:"-"`
-	Type                 string               `yaml:"type"` // "singbox" or "xray"
-	ConfigDir            string               `yaml:"config_dir"`
-	LogLevel             string               `yaml:"log_level"`
+	DevicePolicyRevision          string               `yaml:"-"`
+	DevicePolicyMode              string               `yaml:"device_policy_mode"` // off, compatible, optional, strict
+	IgnoreNodeOptionalProxySource bool                 `yaml:"-"`
+	StrictDeviceLeases            bool                 `yaml:"strict_device_leases"`
+	TrustedProxies                []string             `yaml:"trusted_proxies"`
+	LeaseManager                  *devicelease.Manager `yaml:"-"`
+	ProxyDeviceLeaseManager       *devicelease.Manager `yaml:"-"`
+	Type                          string               `yaml:"type"` // "singbox" or "xray"
+	ConfigDir                     string               `yaml:"config_dir"`
+	LogLevel                      string               `yaml:"log_level"`
 
 	// GeoDataDir is the directory that contains GeoIP/GeoSite database files.
 	// For sing-box: geoip.db and geosite.db (geoip2-format).
@@ -711,11 +713,15 @@ func (c *Config) validate() error {
 	case "off", "compatible":
 		c.Kernel.DevicePolicyMode = mode
 		c.Kernel.StrictDeviceLeases = false
+	case "optional":
+		c.Kernel.DevicePolicyMode = mode
+		c.Kernel.StrictDeviceLeases = false
+		c.Kernel.TrustedProxies = nil
 	case "strict":
 		c.Kernel.DevicePolicyMode = mode
 		c.Kernel.StrictDeviceLeases = true
 	default:
-		return fmt.Errorf("kernel.device_policy_mode must be 'off', 'compatible', or 'strict', got '%s'", c.Kernel.DevicePolicyMode)
+		return fmt.Errorf("kernel.device_policy_mode must be 'off', 'compatible', 'optional', or 'strict', got '%s'", c.Kernel.DevicePolicyMode)
 	}
 	if mode == "compatible" || mode == "strict" {
 		if len(c.Kernel.TrustedProxies) == 0 {
@@ -840,6 +846,7 @@ func (c *Config) ExpandMachineNode(nodeID int, nodeType string) *Config {
 	nodeCfg.Panel.NodeType = nodeType
 	nodeCfg.Panel.Token = c.Machine.Token
 	nodeCfg.Panel.MachineID = c.Machine.MachineID
+	nodeCfg.Kernel.IgnoreNodeOptionalProxySource = true
 
 	nodeCfg.Kernel.ConfigDir = fmt.Sprintf("%s/node-%d", c.Kernel.ConfigDir, nodeID)
 	if nodeCfg.Kernel.GeoDataDir == c.Kernel.ConfigDir {

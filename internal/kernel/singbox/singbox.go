@@ -10,6 +10,7 @@ import (
 
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/listener"
 	"github.com/sagernet/sing-box/include"
 	singLog "github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -48,7 +49,8 @@ type SingBox struct {
 	// connTracker is our lightweight in-process byte/IP tracker.
 	// Created fresh on every Start (full restart).
 	// Survives Reload (hot-swap) since live connections persist.
-	connTracker *ConnTracker
+	connTracker  *ConnTracker
+	proxyDevices kernel.ProxySourceReports
 
 	// speedLimitFunc resolves a user UUID to a *rate.Limiter.
 	// Set once by SetSpeedLimitFunc and forwarded to every new ConnTracker.
@@ -93,6 +95,9 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	if err := kernel.ValidateStrict(s.cfg, nodeConfig); err != nil {
 		return err
 	}
+	if err := kernel.ValidateProxyDeviceLimit(s.cfg, nodeConfig); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -120,7 +125,7 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	oldTracker := s.connTracker
 
 	instance, err := box.New(box.Options{
-		Context: ctx,
+		Context: s.optionalProxyContext(ctx, nodeConfig),
 		Options: opts,
 	})
 	if err != nil {
@@ -141,11 +146,11 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 
 	s.trackerRegistered = false
 	s.registerTracker(ctx)
-	if s.cfg.StrictDeviceLeases && !s.trackerRegistered {
+	if (s.cfg.StrictDeviceLeases || kernel.UsesProxyDeviceLimit(s.cfg, nodeConfig)) && !s.trackerRegistered {
 		instance.Close()
 		cancel()
 		s.connTracker = oldTracker
-		return fmt.Errorf("strict admission tracker unavailable")
+		return fmt.Errorf("device admission tracker unavailable")
 	}
 
 	if err := instance.Start(); err != nil {
@@ -206,6 +211,9 @@ func recycleOldBox(oldBox *box.Box, oldCancel context.CancelFunc, oldCtx context
 // continue to be tracked correctly.
 func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	if err := kernel.ValidateStrict(s.cfg, nodeConfig); err != nil {
+		return err
+	}
+	if err := kernel.ValidateProxyDeviceLimit(s.cfg, nodeConfig); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -311,7 +319,7 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 		// The brief listen gap (< 1 ms) is far less disruptive than a full restart.
 		_ = im.Remove(tag) // ignore error when tag doesn't exist yet
 		logger := nopFactory.NewLogger(fmt.Sprintf("inbound/%s[%s]", inb.Type, tag))
-		if err := im.Create(s.ctx, router, logger, tag, inb.Type, inb.Options); err != nil {
+		if err := im.Create(s.optionalProxyContext(s.ctx, nodeConfig), router, logger, tag, inb.Type, inb.Options); err != nil {
 			return fmt.Errorf("recreate inbound %s: %w", tag, err)
 		}
 	}
@@ -326,6 +334,22 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 	s.users = users
 	s.nodeConfig = nodeConfig
 	s.tls = tls
+	return nil
+}
+
+func (s *SingBox) optionalProxyContext(ctx context.Context, nodeConfig *model.NodeSpec) context.Context {
+	if read := kernel.ProxySourceReaderFor(s.cfg, nodeConfig, &s.proxyDevices); read != nil {
+		return listener.ContextWithOptionalProxy(ctx, nodeConfig.ServerPort, read)
+	}
+	return ctx
+}
+
+func (s *SingBox) ProxyDeviceIPs() map[int][]string { return s.proxyDevices.Snapshot() }
+
+func (s *SingBox) OptionalProxySources() map[int][]string {
+	if tracker := s.connTrackerSafe(); tracker != nil {
+		return tracker.proxySources.Snapshot()
+	}
 	return nil
 }
 
@@ -615,7 +639,7 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 
 		_ = im.Remove(tag)
 		logger := nopFactory.NewLogger(fmt.Sprintf("inbound/%s[%s]", inb.Type, tag))
-		if err := im.Create(s.ctx, router, logger, tag, inb.Type, inb.Options); err != nil {
+		if err := im.Create(s.optionalProxyContext(s.ctx, s.nodeConfig), router, logger, tag, inb.Type, inb.Options); err != nil {
 			return fmt.Errorf("recreate inbound %s: %w", tag, err)
 		}
 	}

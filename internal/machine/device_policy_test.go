@@ -59,3 +59,18 @@ func TestPolicyChangeTriggersDifferentDiscoveryKey(t *testing.T) {
 		t.Fatal("exit not detected")
 	}
 }
+
+func TestOptionalPolicyForMachineDoesNotUseTrustedProxies(t *testing.T) {
+	for _, mode := range []string{"optional", "proxy_limit"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := config.KernelConfig{IgnoreNodeOptionalProxySource: true, StrictDeviceLeases: true, TrustedProxies: []string{"127.0.0.1/32"}}
+			policy := &panel.DevicePolicy{Mode: mode, Revision: "policy-1"}
+			if err := applyDevicePolicy(&cfg, policy); err != nil {
+				t.Fatal(err)
+			}
+			if cfg.DevicePolicyMode != mode || cfg.StrictDeviceLeases || len(cfg.TrustedProxies) != 0 || !cfg.IgnoreNodeOptionalProxySource || cfg.DevicePolicyRevision != "policy-1" {
+				t.Fatalf("unexpected policy config: %+v", cfg)
+			}
+		})
+	}
+}

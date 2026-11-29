@@ -3,7 +3,6 @@ package xray
 import (
 	"context"
 	"errors"
-	"github.com/cedar2025/xboard-node/internal/devicelease"
 	"reflect"
 	"sort"
 	"sync"
@@ -17,7 +16,10 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet"
 
+	"github.com/cedar2025/xboard-node/internal/devicelease"
+	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
 
@@ -67,10 +69,11 @@ func limitDispatcherFactory(ctx context.Context, config interface{}) (interface{
 // intact, so the dispatcher is limited to gate-keeping and safe connection
 // lifecycle bookkeeping.
 type LimitDispatcher struct {
-	leases      *devicelease.Manager
-	credentials map[string]string
-	inner       interface{}        // original DefaultDispatcher (Feature + Dispatcher)
-	innerDisp   routing.Dispatcher // same object, typed as Dispatcher
+	proxySources kernel.ProxySourceReports
+	leases       *devicelease.Manager
+	credentials  map[string]string
+	inner        interface{}        // original DefaultDispatcher (Feature + Dispatcher)
+	innerDisp    routing.Dispatcher // same object, typed as Dispatcher
 
 	// limitedUsers: users with device limit > 0, protected by mu.
 	// Needs deterministic IP ordering for kick decisions.
@@ -106,6 +109,9 @@ func (ic *ipCounter) aliveIPs() map[string]bool {
 // ─── routing.Dispatcher ──────────────────────────────────────────────────────
 
 func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
+	if err := d.AuthorizeProxyDevice(ctx); err != nil {
+		return nil, err
+	}
 	lease, leaseErr := d.authorizeStrict(ctx, dest)
 	if leaseErr != nil {
 		return nil, leaseErr
@@ -130,13 +136,16 @@ func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*
 	}
 
 	if email != "" {
-		d.trackLink(link, email, sourceIP, isTCP)
+		d.trackLink(ctx, link, email, sourceIP, isTCP)
 	}
 	guardLink(link, lease)
 	return link, nil
 }
 
 func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *transport.Link) error {
+	if err := d.AuthorizeProxyDevice(ctx); err != nil {
+		return err
+	}
 	lease, leaseErr := d.authorizeStrict(ctx, dest)
 	if leaseErr != nil {
 		return leaseErr
@@ -150,7 +159,7 @@ func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination
 	}
 
 	if email != "" {
-		d.trackLink(link, email, sourceIP, isTCP)
+		d.trackLink(ctx, link, email, sourceIP, isTCP)
 	}
 	guardLink(link, lease)
 	err = d.innerDisp.DispatchLink(ctx, dest, link)
@@ -170,6 +179,10 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 	}
 	email = si.User.Email
 	sourceIP = si.Source.Address.IP().String()
+	if internet.ProxyDeviceAdmissionFromContext(ctx) != nil {
+		// V5 device state is tracked on the carrier. Keep the actual session source intact.
+		return email, sourceIP, false, nil
+	}
 	isTCP = dest.Network == net.Network_TCP
 
 	if d.checkDeviceLimit(email, sourceIP, isTCP) {
@@ -182,10 +195,24 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 // trackLink records connection lifecycle without mutating xray-core owned
 // transport primitives. This keeps mux/XUDP compatible while still allowing
 // the dispatcher to release device-limit state when the link closes.
-func (d *LimitDispatcher) trackLink(link *transport.Link, email, sourceIP string, isTCP bool) {
+func (d *LimitDispatcher) trackLink(ctx context.Context, link *transport.Link, email, sourceIP string, isTCP bool) {
 	d.connCount.Add(1)
+	var stopTracking func() bool
+	var releaseProxySource func()
+	if claimed := internet.OptionalProxySource(ctx); claimed.IsValid() && internet.ProxyDeviceAdmissionFromContext(ctx) == nil {
+		d.mu.RLock()
+		uid := d.emailToUID[email]
+		d.mu.RUnlock()
+		releaseProxySource = d.proxySources.Track(uid, claimed)
+		if releaseProxySource != nil {
+			stopTracking = context.AfterFunc(ctx, releaseProxySource)
+		}
+	}
 
 	onClose := func() {
+		if stopTracking != nil && stopTracking() {
+			releaseProxySource()
+		}
 		if isTCP {
 			d.delConn(email, sourceIP)
 		}
@@ -219,11 +246,15 @@ func (d *LimitDispatcher) Close() error {
 // ─── Limit management (called by Xray kernel) ──────────────────────────────
 
 func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits, _ map[string]int) {
+	d.updateAdmission(emailToUID, deviceLimits, nil)
+}
+
+func (d *LimitDispatcher) updateAdmission(emailToUID map[string]int, deviceLimits map[string]int, credentials map[string]string) {
 	d.mu.Lock()
 	d.emailToUID = emailToUID
 	d.deviceLimits = deviceLimits
+	d.credentials = credentials
 	d.mu.Unlock()
-
 }
 
 func (d *LimitDispatcher) ResetConns() {
@@ -243,15 +274,12 @@ func (d *LimitDispatcher) ResetConns() {
 // GetConnectionState returns dispatcher-tracked alive IPs and connection count.
 // Traffic bytes are intentionally left to xray's built-in stats pipeline.
 func (d *LimitDispatcher) GetConnectionState() (aliveIPs map[int]map[string]bool, connCount int) {
+	aliveIPs = make(map[int]map[string]bool)
 	d.mu.RLock()
 	emailToUID := d.emailToUID
-	limitedIPs := d.limitedIPs
-	d.mu.RUnlock()
 
-	aliveIPs = make(map[int]map[string]bool)
-
-	// Collect IPs from limited users (under RLock snapshot).
-	for email, ipsMap := range limitedIPs {
+	// Copy the limited-user IP maps while they are protected by the read lock.
+	for email, ipsMap := range d.limitedIPs {
 		uid := emailToUID[email]
 		if uid == 0 {
 			continue
@@ -264,6 +292,7 @@ func (d *LimitDispatcher) GetConnectionState() (aliveIPs map[int]map[string]bool
 			aliveIPs[uid] = ipSet
 		}
 	}
+	d.mu.RUnlock()
 
 	// Collect IPs from unlimited users (lock-free).
 	d.unlimitedIPs.Range(func(key, value interface{}) bool {

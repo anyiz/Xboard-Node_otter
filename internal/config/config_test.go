@@ -327,7 +327,6 @@ kernel:
 	}
 }
 
-
 func TestLoadRoot_LegacyConfigNormalizesToSingleInstance(t *testing.T) {
 	path := writeTemp(t, `
 panel:
@@ -541,5 +540,25 @@ func TestInheritFrom_AutoTLSInheritedWhenChildHasNoCertConfig(t *testing.T) {
 	child.inheritFrom(parent)
 	if !child.Cert.AutoTLS {
 		t.Error("auto_tls should be inherited when child has no cert config")
+	}
+}
+
+func TestLoadOptionalPolicyDisablesLegacyLeaseSettings(t *testing.T) {
+	path := writeTemp(t, `
+panel:
+  url: https://panel.example.com
+  token: test
+  node_id: 1
+kernel:
+  device_policy_mode: optional
+  strict_device_leases: true
+  trusted_proxies: ["192.0.2.1/32"]
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Kernel.DevicePolicyMode != "optional" || cfg.Kernel.StrictDeviceLeases || len(cfg.Kernel.TrustedProxies) != 0 {
+		t.Fatalf("unexpected optional configuration: %+v", cfg.Kernel)
 	}
 }

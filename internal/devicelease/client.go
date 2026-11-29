@@ -31,6 +31,7 @@ type API interface {
 type Client struct {
 	URL, Token        string
 	NodeID, MachineID int
+	ProxyDeviceLimit  bool
 	HTTP              *http.Client
 }
 
@@ -58,6 +59,9 @@ func (c *Client) Call(ctx context.Context, op string, items []Item) ([]Result, e
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Device-Leases", "v1")
+	if c.ProxyDeviceLimit {
+		req.Header.Set("X-Device-Policy", "v5")
+	}
 	hc := c.HTTP
 	if hc == nil {
 		hc = http.DefaultClient

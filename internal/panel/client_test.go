@@ -359,3 +359,53 @@ func TestReport_EmptyAliveSnapshotIsNotOmitted(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestMachineDiscoveryAdvertisesOptionalPolicy(t *testing.T) {
+	ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("X-Device-Policy"); got != "v5" {
+			t.Errorf("X-Device-Policy = %q, want v5", got)
+		}
+		if got := r.Header.Get("X-Device-Leases"); got != "v1" {
+			t.Errorf("X-Device-Leases = %q, want v1", got)
+		}
+		json.NewEncoder(w).Encode(MachineNodesResponse{Nodes: []MachineNode{{ID: 1, DevicePolicy: &DevicePolicy{Mode: "optional", Revision: "optional-1"}}}})
+	})
+	defer ts.Close()
+
+	got, err := client.GetMachineNodes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Nodes) != 1 || got.Nodes[0].DevicePolicy == nil || got.Nodes[0].DevicePolicy.Mode != "optional" {
+		t.Fatalf("unexpected discovery response: %+v", got)
+	}
+}
+
+func TestReportOptionalSourceClaimsForSingleAndMachineNodes(t *testing.T) {
+	for _, machine := range []int{0, 31} {
+		ts, _ := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Alive   map[string][]string `json:"alive"`
+				Metrics struct {
+					OptionalSources map[string][]string `json:"optional_proxy_sources"`
+				} `json:"metrics"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			if got := body.Alive["14"]; len(got) != 1 || got[0] != "127.0.0.1" {
+				t.Errorf("alive = %v", body.Alive)
+			}
+			if got := body.Metrics.OptionalSources["14"]; len(got) != 1 || got[0] != "198.51.100.5" {
+				t.Errorf("optional proxy sources = %v", body.Metrics.OptionalSources)
+			}
+		})
+		client := NewClient(config.PanelConfig{URL: ts.URL, Token: "test", NodeID: 16, MachineID: machine})
+		metrics := map[string]interface{}{"optional_proxy_sources": map[int][]string{14: {"198.51.100.5"}}}
+		err := client.Report(nil, map[int][]string{14: {"127.0.0.1"}}, nil, 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, metrics)
+		ts.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}

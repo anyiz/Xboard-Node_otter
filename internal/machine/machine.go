@@ -408,6 +408,12 @@ func (p *machineNodePush) IsConnected() bool {
 	return p.ws != nil && p.ws.IsConnected()
 }
 
+func (p *machineNodePush) SendNodeStatus(stats map[string]interface{}) {
+	if p.ws != nil {
+		p.ws.SendNodeStatus(p.nodeID, stats)
+	}
+}
+
 func (p *machineNodePush) SendDeviceReport(devices map[int][]string) {
 	if p.ws == nil {
 		return
@@ -454,21 +460,25 @@ func applyDevicePolicy(cfg *config.KernelConfig, policy *panel.DevicePolicy) err
 			mode = "off"
 		}
 	}
-	if mode != "off" && mode != "compatible" && mode != "strict" {
+	if mode != "off" && mode != "compatible" && mode != "strict" && mode != "optional" && mode != "proxy_limit" {
 		return fmt.Errorf("invalid device policy mode: %s", mode)
 	}
-	if mode != "off" && len(policy.TrustedProxies) == 0 {
+	if (mode == "compatible" || mode == "strict") && len(policy.TrustedProxies) == 0 {
 		return fmt.Errorf("trusted proxies required")
 	}
-	for _, source := range policy.TrustedProxies {
+	trustedProxies := policy.TrustedProxies
+	if mode == "optional" || mode == "proxy_limit" {
+		trustedProxies = nil
+	}
+	for _, source := range trustedProxies {
 		prefix, err := netip.ParsePrefix(source)
 		if err != nil || prefix.Bits() == 0 {
 			return fmt.Errorf("invalid or unrestricted trusted proxy: %s", source)
 		}
 	}
+	cfg.TrustedProxies = append([]string(nil), trustedProxies...)
 	cfg.DevicePolicyMode = mode
 	cfg.StrictDeviceLeases = mode == "strict"
-	cfg.TrustedProxies = append([]string(nil), policy.TrustedProxies...)
 	cfg.DevicePolicyRevision = policy.Revision
 	return nil
 }

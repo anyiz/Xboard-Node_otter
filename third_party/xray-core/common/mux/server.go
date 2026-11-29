@@ -42,6 +42,9 @@ func (s *Server) Dispatch(ctx context.Context, dest net.Destination) (*transport
 	if dest.Address != muxCoolAddress {
 		return s.dispatcher.Dispatch(ctx, dest)
 	}
+	if err := s.authorizeProxyCarrier(ctx); err != nil {
+		return nil, err
+	}
 
 	opts := pipe.OptionsFromContext(ctx)
 	uplinkReader, uplinkWriter := pipe.New(opts...)
@@ -63,6 +66,9 @@ func (s *Server) DispatchLink(ctx context.Context, dest net.Destination, link *t
 	if dest.Address != muxCoolAddress {
 		return s.dispatcher.DispatchLink(ctx, dest, link)
 	}
+	if err := s.authorizeProxyCarrier(ctx); err != nil {
+		return err
+	}
 	worker, err := NewServerWorker(ctx, s.dispatcher, link)
 	if err != nil {
 		return err
@@ -70,6 +76,14 @@ func (s *Server) DispatchLink(ctx context.Context, dest net.Destination, link *t
 	select {
 	case <-ctx.Done():
 	case <-worker.done.Wait():
+	}
+	return nil
+}
+
+func (s *Server) authorizeProxyCarrier(ctx context.Context) error {
+	// Authorize before mux can attach to an existing XUDP stream without redispatching.
+	if auth, ok := s.dispatcher.(interface{ AuthorizeProxyDevice(context.Context) error }); ok {
+		return auth.AuthorizeProxyDevice(ctx)
 	}
 	return nil
 }

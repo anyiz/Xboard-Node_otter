@@ -1,6 +1,7 @@
 package internet
 
 import (
+	"context"
 	"fmt"
 	pp "github.com/pires/go-proxyproto"
 	"net"
@@ -9,6 +10,60 @@ import (
 	"sync"
 	"time"
 )
+
+type optionalProxyKey struct{}
+type optionalProxySourceKey struct{}
+type proxyDeviceAdmissionKey struct{}
+
+type OptionalProxyReader func(net.Conn) (net.Conn, netip.Addr, error)
+type OptionalProxyHandler func(net.Conn, netip.Addr, ProxyDeviceAdmission)
+
+type ProxyDeviceAdmission interface {
+	AuthorizeProxyDevice(context.Context, int, string) error
+}
+
+func ContextWithProxyDeviceAdmission(ctx context.Context, admission ProxyDeviceAdmission) context.Context {
+	if admission == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, proxyDeviceAdmissionKey{}, admission)
+}
+
+func ProxyDeviceAdmissionFromContext(ctx context.Context) ProxyDeviceAdmission {
+	admission, _ := ctx.Value(proxyDeviceAdmissionKey{}).(ProxyDeviceAdmission)
+	return admission
+}
+
+type optionalProxy struct {
+	port   int
+	read   OptionalProxyReader
+	handle OptionalProxyHandler
+}
+
+// ContextWithOptionalProxy configures source claim decoding on one TCP port.
+func ContextWithOptionalProxy(ctx context.Context, port int, read OptionalProxyReader, handle OptionalProxyHandler) context.Context {
+	return context.WithValue(ctx, optionalProxyKey{}, optionalProxy{port: port, read: read, handle: handle})
+}
+
+func OptionalProxyForPort(ctx context.Context, port int) (OptionalProxyReader, OptionalProxyHandler) {
+	proxy, _ := ctx.Value(optionalProxyKey{}).(optionalProxy)
+	if proxy.port != port {
+		return nil, nil
+	}
+	return proxy.read, proxy.handle
+}
+
+func ContextWithOptionalProxySource(ctx context.Context, source netip.Addr) context.Context {
+	if !source.IsValid() {
+		return ctx
+	}
+	return context.WithValue(ctx, optionalProxySourceKey{}, source)
+}
+
+func OptionalProxySource(ctx context.Context) netip.Addr {
+	source, _ := ctx.Value(optionalProxySourceKey{}).(netip.Addr)
+	return source
+}
 
 type proxyPolicy struct {
 	mode     string

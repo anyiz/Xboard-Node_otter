@@ -1,6 +1,7 @@
 package listener
 
 import (
+	"context"
 	"net"
 	"net/netip"
 	"strings"
@@ -101,20 +102,31 @@ func (l *Listener) loopTCPIn() {
 }
 
 func (l *Listener) handleTCP(conn net.Conn) {
-	if l.listenOptions.ProxyProtocol {
-		wrapped, err := acceptProxy(conn, strings.Split(l.listenOptions.ProxyProtocolTrustedSources, ","), l.listenOptions.ProxyProtocolAcceptNoHeader)
-		if err != nil {
-			conn.Close()
-			return
-		}
-		conn = wrapped
+	wrapped := conn
+	var err error
+	var claimed netip.Addr
+	if read := optionalProxyForPort(l.ctx, int(l.listenOptions.ListenPort)); read != nil {
+		wrapped, claimed, err = read(conn)
+	} else if l.listenOptions.ProxyProtocol {
+		wrapped, err = acceptProxy(conn, strings.Split(l.listenOptions.ProxyProtocolTrustedSources, ","), l.listenOptions.ProxyProtocolAcceptNoHeader)
 	}
+	if err != nil {
+		conn.Close()
+		return
+	}
+	conn = wrapped
 	var metadata adapter.InboundContext
 	//nolint:staticcheck
 	metadata.InboundDetour = l.listenOptions.Detour
 	metadata.Source = M.SocksaddrFromNet(conn.RemoteAddr()).Unwrap()
 	metadata.OriginDestination = M.SocksaddrFromNet(conn.LocalAddr()).Unwrap()
 	ctx := log.ContextWithNewID(l.ctx)
+	if admission, ok := conn.(ProxyDeviceAdmission); ok {
+		ctx = context.WithValue(ctx, proxyDeviceAdmissionKey{}, admission)
+	}
+	if claimed.IsValid() {
+		ctx = context.WithValue(ctx, optionalProxySourceKey{}, claimed)
+	}
 	l.logger.InfoContext(ctx, "inbound connection from ", metadata.Source)
 	l.connHandler.NewConnectionEx(ctx, conn, metadata, nil)
 }

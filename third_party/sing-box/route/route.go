@@ -239,6 +239,13 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 		if admission, ok := tracker.(interface{ RejectPackets() bool }); ok && admission.RejectPackets() {
 			return E.New("strict leases: UDP disabled")
 		}
+		if admission, ok := tracker.(interface {
+			AuthorizeProxyDevice(context.Context, adapter.InboundContext) error
+		}); ok {
+			if err := admission.AuthorizeProxyDevice(ctx, metadata); err != nil {
+				return err
+			}
+		}
 	}
 	metadata.Network = N.NetworkUDP
 

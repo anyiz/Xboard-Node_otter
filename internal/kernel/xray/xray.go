@@ -6,7 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"github.com/xtls/xray-core/transport/internet"
+	"net"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ import (
 	"github.com/xtls/xray-core/proxy/trojan"
 	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/proxy/vmess"
+	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/time/rate"
 
 	_ "github.com/xtls/xray-core/main/distro/all"
@@ -57,10 +59,12 @@ type Xray struct {
 	cfg config.KernelConfig
 
 	// mu protects instance, limitDispatcher, users, protocol, inboundTag,
-	// lastKernelHash, and cumTraffic. Never held during slow I/O.
+	// lastKernelHash, optionalProxy, and cumTraffic. Never held during slow I/O.
 	mu              sync.Mutex
 	instance        *xrayCore.Instance
 	limitDispatcher *LimitDispatcher
+	optionalProxy   *atomic.Pointer[kernel.ProxySourceReader]
+	proxyDevices    kernel.ProxySourceReports
 	users           []model.UserSpec
 	nodeConfig      *model.NodeSpec
 	tls             kernel.TLSCert
@@ -119,6 +123,9 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	if err := kernel.ValidateStrict(x.cfg, nodeConfig); err != nil {
 		return err
 	}
+	if err := kernel.ValidateProxyDeviceLimit(x.cfg, nodeConfig); err != nil {
+		return err
+	}
 	mode := x.cfg.DevicePolicyMode
 	if mode == "" && x.cfg.StrictDeviceLeases {
 		mode = "strict"
@@ -148,26 +155,42 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	}
 
 	// ── Phase 2: Create instance (global lock for LD capture) ───────────
+	ctx := context.Background()
+	readProxy := kernel.ProxySourceReaderFor(x.cfg, nodeConfig, &x.proxyDevices)
+	// Prepare a disabled reader on eligible single-node listeners so sync.config can enable it without rebinding.
+	withSourceFlag := *nodeConfig
+	withSourceFlag.OptionalProxySource = true
+	var optionalProxy *atomic.Pointer[kernel.ProxySourceReader]
+	if readProxy != nil || (!nodeConfig.GetProxyProtocol() && kernel.UsesOptionalProxy(x.cfg, &withSourceFlag)) {
+		optionalProxy = new(atomic.Pointer[kernel.ProxySourceReader])
+		optionalProxy.Store(&readProxy)
+		ctx = internet.ContextWithOptionalProxy(ctx, nodeConfig.ServerPort, func(conn net.Conn) (net.Conn, netip.Addr, error) {
+			read := *optionalProxy.Load()
+			if read == nil {
+				return conn, netip.Addr{}, nil
+			}
+			return read(conn)
+		}, nil)
+	}
 	xrayCreationMu.Lock()
-	inst, err := xrayCore.New(pbConfig)
+	globalLimitDispatcher.Store(nil)
+	inst, err := xrayCore.NewWithContext(ctx, pbConfig)
 	ld := globalLimitDispatcher.Load()
 	xrayCreationMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("create xray: %w", err)
 	}
 
-	if ld != nil && x.cfg.StrictDeviceLeases {
-		ld.leases = x.cfg.LeaseManager
-		ids := make(map[string]int)
-		credentials := make(map[string]string)
-		for _, u := range users {
-			ids[userEmail(u.ID)] = u.ID
-			ids[u.UUID] = u.ID
-			credentials[userEmail(u.ID)] = u.UUID
-			credentials[u.UUID] = u.UUID
+	if ld == nil {
+		if kernel.UsesProxyDeviceLimit(x.cfg, nodeConfig) {
+			inst.Close()
+			return fmt.Errorf("device admission dispatcher unavailable")
 		}
-		ld.credentials = credentials
-		ld.UpdateLimits(ids, map[string]int{}, nil)
+	} else {
+		if x.cfg.StrictDeviceLeases {
+			ld.leases = x.cfg.LeaseManager
+		}
+		x.setDispatcherLimits(ld, users)
 	}
 	// ── Phase 3: Start new (no lock, potentially slow) ──────────────────
 	if err := startWithTimeout(inst, startTimeout); err != nil {
@@ -181,6 +204,7 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	oldLD := x.limitDispatcher
 	x.instance = inst
 	x.limitDispatcher = ld
+	x.optionalProxy = optionalProxy
 	x.users = users
 	x.nodeConfig = nodeConfig
 	x.tls = tls
@@ -194,7 +218,6 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	// ── Phase 5: Recycle old (background, non-blocking) ─────────────────
 	closeOld(old, oldLD)
 
-	x.updateDispatcherLimits(users)
 	x.updateBandwidthLimits(users)
 
 	nlog.Core().Info("xray started",
@@ -212,6 +235,9 @@ func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ke
 	if err := kernel.ValidateStrict(x.cfg, nodeConfig); err != nil {
 		return err
 	}
+	if err := kernel.ValidateProxyDeviceLimit(x.cfg, nodeConfig); err != nil {
+		return err
+	}
 	x.updateDispatcherLimits(users)
 	x.updateBandwidthLimits(users)
 
@@ -224,6 +250,27 @@ func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ke
 		x.mu.Unlock()
 		nlog.Core().Debug("xray: limits updated, kernel configuration unchanged")
 		return nil
+	}
+	if x.nodeConfig != nil && (x.nodeConfig.OptionalProxySource != nodeConfig.OptionalProxySource ||
+		x.nodeConfig.ProxyDeviceLimit != nodeConfig.ProxyDeviceLimit) && tlsEqual(x.tls, tls) {
+		previous := *x.nodeConfig
+		previous.OptionalProxySource = nodeConfig.OptionalProxySource
+		previous.ProxyDeviceLimit = nodeConfig.ProxyDeviceLimit
+		if kernel.ComputeHash(&previous, x.users) == newHash {
+			sameReaderMode := kernel.UsesOptionalProxy(x.cfg, x.nodeConfig) == kernel.UsesOptionalProxy(x.cfg, nodeConfig) &&
+				kernel.UsesProxyDeviceLimit(x.cfg, x.nodeConfig) == kernel.UsesProxyDeviceLimit(x.cfg, nodeConfig)
+			if sameReaderMode || (x.optionalProxy != nil && !nodeConfig.GetProxyProtocol()) {
+				if x.optionalProxy != nil {
+					read := kernel.ProxySourceReaderFor(x.cfg, nodeConfig, &x.proxyDevices)
+					x.optionalProxy.Store(&read)
+				}
+				x.nodeConfig = nodeConfig
+				x.lastKernelHash = newHash
+				x.users = users
+				x.mu.Unlock()
+				return nil
+			}
+		}
 	}
 	x.mu.Unlock()
 
@@ -240,6 +287,7 @@ func (x *Xray) Stop() {
 	ld := x.limitDispatcher
 	x.instance = nil
 	x.limitDispatcher = nil
+	x.optionalProxy = nil
 	x.mu.Unlock()
 
 	if ld != nil {
@@ -256,10 +304,20 @@ func tlsEqual(a, b kernel.TLSCert) bool {
 
 // ─── Observability ──────────────────────────────────────────────────────────
 
-// GetUserTraffic returns per-user cumulative traffic from xray's built-in
-// stats pipeline and connection state from the admission dispatcher when
-// available. The dispatcher intentionally no longer wraps transport links,
-// so traffic accounting must come from xray-core itself.
+// OptionalProxySources returns the active, unverified source claims.
+func (x *Xray) OptionalProxySources() map[int][]string {
+	x.mu.Lock()
+	dispatcher := x.limitDispatcher
+	x.mu.Unlock()
+	if dispatcher == nil {
+		return nil
+	}
+	return dispatcher.proxySources.Snapshot()
+}
+
+func (x *Xray) ProxyDeviceIPs() map[int][]string { return x.proxyDevices.Snapshot() }
+
+// GetUserTraffic combines xray-core's cumulative counters with socket-based connection state.
 func (x *Xray) GetUserTraffic(_ context.Context) (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, connCount int, err error) {
 	if !x.running.Load() {
 		return nil, nil, 0, nil
@@ -821,31 +879,31 @@ func (x *Xray) updateDispatcherLimits(users []model.UserSpec) {
 	if ld == nil {
 		return
 	}
+	x.setDispatcherLimits(ld, users)
+}
 
+func (x *Xray) setDispatcherLimits(ld *LimitDispatcher, users []model.UserSpec) {
 	emailToUID := make(map[string]int, len(users)*2)
 	deviceLimits := make(map[string]int)
+	var credentials map[string]string
+	if x.cfg.StrictDeviceLeases || x.cfg.ProxyDeviceLeaseManager != nil {
+		credentials = make(map[string]string, len(users)*2)
+	}
 
 	for _, u := range users {
 		email := userEmail(u.ID)
 		emailToUID[email] = u.ID
 		emailToUID[u.UUID] = u.ID
-		if u.DeviceLimit > 0 {
+		if !x.cfg.StrictDeviceLeases && u.DeviceLimit > 0 {
 			deviceLimits[email] = u.DeviceLimit
 			deviceLimits[u.UUID] = u.DeviceLimit
 		}
-	}
-
-	if x.cfg.StrictDeviceLeases {
-		deviceLimits = map[string]int{}
-		ld.mu.Lock()
-		ld.credentials = make(map[string]string)
-		for _, u := range users {
-			ld.credentials[userEmail(u.ID)] = u.UUID
-			ld.credentials[u.UUID] = u.UUID
+		if credentials != nil {
+			credentials[email] = u.UUID
+			credentials[u.UUID] = u.UUID
 		}
-		ld.mu.Unlock()
 	}
-	ld.UpdateLimits(emailToUID, deviceLimits, nil)
+	ld.updateAdmission(emailToUID, deviceLimits, credentials)
 }
 
 // xrayCreationMu serialises xrayCore.New() + globalLimitDispatcher capture

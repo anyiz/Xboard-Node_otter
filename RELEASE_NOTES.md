@@ -1,9 +1,9 @@
-# Xboard-Node Otter v1.13-otter.5
+# Xboard-Node Otter v1.13-otter.6
 
-Adds the panel-managed `compatible` device policy mode. Trusted TCP relays must send a valid PROXY Protocol header so the node sees the real client IP, while untrusted peers remain usable as ordinary direct connections. The existing per-user device limiter and cross-node IP snapshots continue to apply without requiring strict Redis leases.
+Adds panel-managed, per-credential device limits for native TCP connections relayed with PROXY v2. After authentication, the node leases the declared source IP through the panel. The same credential and IP share a device slot across nodes and streams. When the limit is full, a new IP is denied while existing connections continue.
 
-The policy wire capability is now `v2`. Panels can safely keep `v1` nodes on strict mode and only offer compatibility mode after a new node reports `v2`. Xray and sing-box both enforce trusted relay CIDRs; unrestricted `/0` trust is rejected. Strict mode behavior remains unchanged.
+Clients keep using the existing address, port, and credentials. Connections without a source claim still authenticate and carry traffic, and they do not count toward the PROXY device limit. The socket peer remains the source for routing and ACLs. PROXY v2 on a public listener carries a source claim without authenticating the relay or verifying the address.
 
-Also includes the validated `XBOARD_ACME_DNS_RESOLVERS` override for DNS-01 propagation checks. This permits explicit resolvers without disabling TXT-record verification.
+The node advertises `X-Device-Policy: v5`. A matching panel can enable `proxy_limit` in machine discovery or set `proxy_device_limit: true` for a standalone panel-managed node. The running node reports `proxy_device_limit_active` and sends admitted source IPs in its device snapshot. Xray and sing-box support native TCP VLESS, VMess, Trojan, and Shadowsocks. Sing-box also supports TCP AnyTLS, SOCKS, and HTTP. Existing UDP, strict, and compatible behavior remains available.
 
-Includes Linux amd64/arm64 node and xbctl binaries, SHA256SUMS and install.sh. Install with `--version v1.13-otter.5`; preserve existing machine identity and configuration. Restarting the node briefly interrupts its connections.
+Assets include Linux amd64 and arm64 builds of the node and `xbctl`, `install.sh`, and `SHA256SUMS`. Use `--version v1.13-otter.6` to pin an installation or upgrade.

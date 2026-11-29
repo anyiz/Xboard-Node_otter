@@ -56,19 +56,36 @@ func freePort(t *testing.T) int {
 }
 func openVLESS(t *testing.T, port int, uid uuid.UUID, source string, target int, proxy int) (net.Conn, error) {
 	t.Helper()
-	c, e := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), time.Second)
+	var prefix []byte
+	if proxy > 0 {
+		src := net.ParseIP(source)
+		dst := net.ParseIP("127.0.0.1")
+		if src.To4() == nil {
+			dst = net.IPv6loopback
+		}
+		h := pp.HeaderProxyFromAddrs(byte(proxy), &net.TCPAddr{IP: src, Port: 12345}, &net.TCPAddr{IP: dst, Port: port})
+		var err error
+		prefix, err = h.Format()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return openVLESSWithPrefix(t, port, uid, target, prefix)
+}
+
+func openVLESSWithPrefix(t *testing.T, port int, uid uuid.UUID, target int, prefix []byte) (net.Conn, error) {
+	t.Helper()
+	return openVLESSAt(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), uid, target, prefix)
+}
+
+func openVLESSAt(t *testing.T, addr string, uid uuid.UUID, target int, prefix []byte) (net.Conn, error) {
+	t.Helper()
+	c, e := net.DialTimeout("tcp", addr, time.Second)
 	if e != nil {
 		return nil, e
 	}
 	c.SetDeadline(time.Now().Add(2 * time.Second))
-	if proxy > 0 {
-		h := pp.HeaderProxyFromAddrs(byte(proxy), &net.TCPAddr{IP: net.ParseIP(source), Port: 12345}, &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: port})
-		if _, e = h.WriteTo(c); e != nil {
-			c.Close()
-			return nil, e
-		}
-	}
-	request := []byte{0}
+	request := append(append([]byte(nil), prefix...), 0)
 	request = append(request, uid[:]...)
 	request = append(request, 0, 1)
 	request = binary.BigEndian.AppendUint16(request, uint16(target))
