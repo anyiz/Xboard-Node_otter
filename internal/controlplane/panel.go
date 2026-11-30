@@ -75,6 +75,9 @@ func (p *PanelControlPlane) Poll(ctx context.Context) (Snapshot, error) {
 	}
 	users, err := p.client.GetUsers()
 	if err != nil {
+		if configSnapshot != nil {
+			p.client.ResetConfigETag()
+		}
 		return Snapshot{}, fmt.Errorf("poll users: %w", err)
 	}
 	select {
@@ -181,4 +184,8 @@ func (p *panelPushClient) Run(ctx context.Context) { p.inner.Run(ctx) }
 func (p *panelPushClient) IsConnected() bool       { return p.inner.IsConnected() }
 func (p *panelPushClient) SendDeviceReport(devices map[int][]string) {
 	p.inner.SendDeviceReport(devices)
+}
+
+func (p *panelPushClient) SendNodeStatus(metrics map[string]interface{}) {
+	p.inner.SendNodeStatus(0, metrics)
 }

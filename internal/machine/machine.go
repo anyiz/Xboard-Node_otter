@@ -23,6 +23,8 @@ import (
 // nodeHandle tracks a running node service.
 type nodeHandle struct {
 	policyKey string
+	revision  string
+	service   *service.Service
 	cancel    context.CancelFunc
 	done      chan struct{}
 	mailbox   *controlplane.NodeMailbox
@@ -119,6 +121,12 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 // ─── Node lifecycle ──────────────────────────────────────────────────────
 
 func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
+	nodeCfg := o.cfg.ExpandMachineNode(mn.ID, mn.Type)
+	if err := applyDevicePolicy(&nodeCfg.Kernel, mn.DevicePolicy); err != nil {
+		nlog.Core().Error("invalid device policy; node stays stopped", "node_id", mn.ID, "error", err)
+		return
+	}
+
 	o.mu.Lock()
 	if _, exists := o.nodes[mn.ID]; exists {
 		o.mu.Unlock()
@@ -128,20 +136,13 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 	nodeCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	mb := controlplane.NewNodeMailbox()
-	o.nodes[mn.ID] = &nodeHandle{cancel: cancel, done: done, mailbox: mb, policyKey: policyKey(mn)}
+	handle := &nodeHandle{cancel: cancel, done: done, mailbox: mb, policyKey: policyKey(nodeCfg.Kernel), revision: nodeCfg.Kernel.DevicePolicyRevision}
+	o.nodes[mn.ID] = handle
 	o.mu.Unlock()
 
 	o.eventsMu.Lock()
 	o.mailboxes[mn.ID] = mb
 	o.eventsMu.Unlock()
-
-	nodeCfg := o.cfg.ExpandMachineNode(mn.ID, mn.Type)
-	if err := applyDevicePolicy(&nodeCfg.Kernel, mn.DevicePolicy); err != nil {
-		nlog.Core().Error("invalid device policy; node stays stopped", "node_id", mn.ID, "error", err)
-		cancel()
-		close(done)
-		return
-	}
 
 	perNodeClient := o.client.ForNode(mn.ID)
 
@@ -176,6 +177,10 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 
 	cp := controlplane.NewMachinePanelControlPlane(perNodeClient, nodeCfg.Kernel, push, registerFn)
 	svc := service.NewWithControlPlane(nodeCfg, cp)
+	o.mu.Lock()
+	handle.service = svc
+	svc.SetDevicePolicyRevision(handle.revision)
+	o.mu.Unlock()
 
 	nlog.Core().Info(fmt.Sprintf("machine: starting node %d (%s/%s)",
 		mn.ID, mn.Type, mn.Name))
@@ -250,8 +255,22 @@ func (o *Orchestrator) rediscover(ctx context.Context) {
 	var toRemove []int
 	for id, handle := range o.nodes {
 		n, ok := wanted[id]
-		if !ok || handle.policyKey != policyKey(n) || nodeExited(handle.done) {
+		if !ok || nodeExited(handle.done) {
 			toRemove = append(toRemove, id)
+			continue
+		}
+		kcfg := o.cfg.Kernel
+		if err := applyDevicePolicy(&kcfg, n.DevicePolicy); err != nil {
+			nlog.Core().Warn("machine: ignoring invalid device policy for running node", "node_id", id, "error", err)
+			continue
+		}
+		if handle.policyKey != policyKey(kcfg) {
+			toRemove = append(toRemove, id)
+			continue
+		}
+		handle.revision = kcfg.DevicePolicyRevision
+		if handle.service != nil {
+			handle.service.SetDevicePolicyRevision(handle.revision)
 		}
 	}
 	o.mu.Unlock()
@@ -431,11 +450,16 @@ func (p *machineNodePush) SendDeviceReport(devices map[int][]string) {
 	p.ws.SendRaw(panel.WSEventReportDevices, data)
 }
 
-// Missing policy preserves local settings. Policy changes close the old
-// service before a replacement starts, draining all old authorizations.
-func policyKey(node panel.MachineNode) string {
-	b, _ := json.Marshal(node.DevicePolicy)
-	return string(b)
+// Only an effective listener policy change needs to restart the node.
+func policyKey(cfg config.KernelConfig) string {
+	switch cfg.DevicePolicyMode {
+	case "optional":
+		return "optional"
+	case "compatible":
+		return "compatible:" + strings.Join(cfg.TrustedProxies, ",")
+	default:
+		return "off"
+	}
 }
 func nodeExited(done <-chan struct{}) bool {
 	select {
@@ -449,9 +473,6 @@ func applyDevicePolicy(cfg *config.KernelConfig, policy *panel.DevicePolicy) err
 	if policy == nil {
 		return nil
 	}
-	if strings.TrimSpace(policy.Revision) == "" {
-		return fmt.Errorf("missing policy revision")
-	}
 	mode := strings.ToLower(strings.TrimSpace(policy.Mode))
 	if mode == "" {
 		if policy.Enabled {
@@ -460,25 +481,30 @@ func applyDevicePolicy(cfg *config.KernelConfig, policy *panel.DevicePolicy) err
 			mode = "off"
 		}
 	}
-	if mode != "off" && mode != "compatible" && mode != "strict" && mode != "optional" && mode != "proxy_limit" {
+	revision := strings.TrimSpace(policy.Revision)
+	var trustedProxies []string
+	switch mode {
+	case "strict", "proxy_limit":
+		// Continue serving during rollout without acknowledging a lease policy.
+		mode, revision = "optional", ""
+	case "compatible":
+		if len(policy.TrustedProxies) == 0 {
+			return fmt.Errorf("trusted proxies required")
+		}
+		for _, source := range policy.TrustedProxies {
+			prefix, err := netip.ParsePrefix(source)
+			if err != nil || prefix.Bits() == 0 {
+				return fmt.Errorf("invalid or unrestricted trusted proxy: %s", source)
+			}
+		}
+		trustedProxies = append([]string(nil), policy.TrustedProxies...)
+	case "off", "optional":
+	default:
 		return fmt.Errorf("invalid device policy mode: %s", mode)
 	}
-	if (mode == "compatible" || mode == "strict") && len(policy.TrustedProxies) == 0 {
-		return fmt.Errorf("trusted proxies required")
-	}
-	trustedProxies := policy.TrustedProxies
-	if mode == "optional" || mode == "proxy_limit" {
-		trustedProxies = nil
-	}
-	for _, source := range trustedProxies {
-		prefix, err := netip.ParsePrefix(source)
-		if err != nil || prefix.Bits() == 0 {
-			return fmt.Errorf("invalid or unrestricted trusted proxy: %s", source)
-		}
-	}
-	cfg.TrustedProxies = append([]string(nil), trustedProxies...)
+	cfg.TrustedProxies = trustedProxies
 	cfg.DevicePolicyMode = mode
-	cfg.StrictDeviceLeases = mode == "strict"
-	cfg.DevicePolicyRevision = policy.Revision
+	cfg.StrictDeviceLeases = false
+	cfg.DevicePolicyRevision = revision
 	return nil
 }

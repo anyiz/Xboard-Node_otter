@@ -17,7 +17,7 @@ import (
 func TestSingBoxCapabilities(t *testing.T) {
 	s := New(config.KernelConfig{Type: "sing-box"})
 	caps := s.Capabilities()
-	if !caps.PerUserSpeedLimit || !caps.DeviceLimit || !caps.AliveIPTracking || !caps.ForceCloseUser {
+	if !caps.PerUserSpeedLimit || !caps.AliveIPTracking || !caps.ForceCloseUser {
 		t.Fatalf("unexpected sing-box capabilities: %+v", caps)
 	}
 	if caps.BuiltInTrafficStats || caps.ForceCloseConnection {
@@ -35,8 +35,6 @@ func TestSingBoxCapabilities(t *testing.T) {
 		t.Fatalf("Protocols() missing hysteria: %v", protocols)
 	}
 }
-
-
 
 type testConn struct {
 	closed bool
@@ -60,11 +58,11 @@ func (c *testConn) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-func (c *testConn) Close() error { c.closed = true; return nil }
-func (c *testConn) LocalAddr() net.Addr { return &net.TCPAddr{} }
-func (c *testConn) RemoteAddr() net.Addr { return &net.TCPAddr{} }
-func (c *testConn) SetDeadline(time.Time) error { return nil }
-func (c *testConn) SetReadDeadline(time.Time) error { return nil }
+func (c *testConn) Close() error                     { c.closed = true; return nil }
+func (c *testConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (c *testConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (c *testConn) SetDeadline(time.Time) error      { return nil }
+func (c *testConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *testConn) SetWriteDeadline(time.Time) error { return nil }
 
 func testInboundContext(uuid, ip string) adapter.InboundContext {
@@ -113,53 +111,6 @@ func TestConnTrackerRoutedConnectionTracksTrafficAndAliveIPs(t *testing.T) {
 	}
 	if connCount != 0 {
 		t.Fatalf("connCount after close = %d, want 0", connCount)
-	}
-}
-
-func TestConnTrackerRoutedConnectionRejectsWhenDeviceLimitExceeded(t *testing.T) {
-	tracker := NewConnTracker(0)
-	tracker.SetUserMap(map[string]int{"uuid-1": 1})
-	tracker.SetDeviceLimitFunc(func(uuid string) (int, bool) {
-		if uuid != "uuid-1" {
-			return 0, false
-		}
-		return 1, true
-	})
-
-	first := &testConn{}
-	wrapped1 := tracker.RoutedConnection(context.Background(), first, testInboundContext("uuid-1", "1.1.1.1"), nil, nil)
-	if wrapped1 == first {
-		t.Fatal("expected first connection to be wrapped")
-	}
-
-	second := &testConn{}
-	wrapped2 := tracker.RoutedConnection(context.Background(), second, testInboundContext("uuid-1", "2.2.2.2"), nil, nil)
-	if wrapped2 != second {
-		t.Fatal("expected rejected connection to be returned unwrapped")
-	}
-	if !second.closed {
-		t.Fatal("expected rejected connection to be closed")
-	}
-}
-
-func TestConnTrackerCheckDeviceGateMergesFreshGlobalDevices(t *testing.T) {
-	tracker := NewConnTracker(0)
-	tracker.SetUserMap(map[string]int{"uuid-1": 1})
-	us := tracker.users[1]
-	us.addConn("1.1.1.1")
-	tracker.UpdateGlobalDevices(map[int][]string{1: {"9.9.9.9"}})
-
-	if tracker.checkDeviceGate(us, 1, "2.2.2.2", 2) {
-		t.Fatal("expected lexicographically earlier candidate to remain allowed")
-	}
-	if !tracker.checkDeviceGate(us, 1, "99.99.99.99", 2) {
-		t.Fatal("expected merged local+global device state to reject lexicographically later third device")
-	}
-	if tracker.checkDeviceGate(us, 1, "1.1.1.1", 2) {
-		t.Fatal("existing local IP should still be allowed")
-	}
-	if tracker.checkDeviceGate(us, 1, "9.9.9.9", 2) {
-		t.Fatal("existing global IP should still be allowed")
 	}
 }
 

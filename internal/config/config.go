@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/cedar2025/xboard-node/internal/devicelease"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 	"golang.org/x/term"
 	"gopkg.in/yaml.v3"
@@ -120,16 +119,14 @@ type WSConfig struct {
 }
 
 type KernelConfig struct {
-	DevicePolicyRevision          string               `yaml:"-"`
-	DevicePolicyMode              string               `yaml:"device_policy_mode"` // off, compatible, optional, strict
-	IgnoreNodeOptionalProxySource bool                 `yaml:"-"`
-	StrictDeviceLeases            bool                 `yaml:"strict_device_leases"`
-	TrustedProxies                []string             `yaml:"trusted_proxies"`
-	LeaseManager                  *devicelease.Manager `yaml:"-"`
-	ProxyDeviceLeaseManager       *devicelease.Manager `yaml:"-"`
-	Type                          string               `yaml:"type"` // "singbox" or "xray"
-	ConfigDir                     string               `yaml:"config_dir"`
-	LogLevel                      string               `yaml:"log_level"`
+	DevicePolicyRevision          string   `yaml:"-"`
+	DevicePolicyMode              string   `yaml:"device_policy_mode"` // off, compatible, optional
+	IgnoreNodeOptionalProxySource bool     `yaml:"-"`
+	StrictDeviceLeases            bool     `yaml:"strict_device_leases"`
+	TrustedProxies                []string `yaml:"trusted_proxies"`
+	Type                          string   `yaml:"type"` // "singbox" or "xray"
+	ConfigDir                     string   `yaml:"config_dir"`
+	LogLevel                      string   `yaml:"log_level"`
 
 	// GeoDataDir is the directory that contains GeoIP/GeoSite database files.
 	// For sing-box: geoip.db and geosite.db (geoip2-format).
@@ -709,21 +706,21 @@ func (c *Config) validate() error {
 	mode := strings.ToLower(strings.TrimSpace(c.Kernel.DevicePolicyMode))
 	switch mode {
 	case "":
-		// Preserve the legacy strict_device_leases switch when no mode is set.
-	case "off", "compatible":
-		c.Kernel.DevicePolicyMode = mode
-		c.Kernel.StrictDeviceLeases = false
-	case "optional":
-		c.Kernel.DevicePolicyMode = mode
-		c.Kernel.StrictDeviceLeases = false
-		c.Kernel.TrustedProxies = nil
-	case "strict":
-		c.Kernel.DevicePolicyMode = mode
-		c.Kernel.StrictDeviceLeases = true
+		if c.Kernel.StrictDeviceLeases {
+			mode = "optional"
+		}
+	case "strict", "proxy_limit":
+		mode = "optional"
+	case "off", "compatible", "optional":
 	default:
-		return fmt.Errorf("kernel.device_policy_mode must be 'off', 'compatible', 'optional', or 'strict', got '%s'", c.Kernel.DevicePolicyMode)
+		return fmt.Errorf("kernel.device_policy_mode must be 'off', 'compatible', or 'optional', got '%s'", c.Kernel.DevicePolicyMode)
 	}
-	if mode == "compatible" || mode == "strict" {
+	c.Kernel.DevicePolicyMode = mode
+	c.Kernel.StrictDeviceLeases = false
+	if mode == "optional" {
+		c.Kernel.TrustedProxies = nil
+	}
+	if mode == "compatible" {
 		if len(c.Kernel.TrustedProxies) == 0 {
 			return fmt.Errorf("kernel.device_policy_mode %s requires trusted_proxies", mode)
 		}

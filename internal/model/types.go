@@ -3,9 +3,7 @@ package model
 import "github.com/cedar2025/xboard-node/internal/config"
 
 type NodeSpec struct {
-	StrictDeviceLeases  bool `json:"strict_device_leases"`
 	OptionalProxySource bool `json:"optional_proxy_source"`
-	ProxyDeviceLimit    bool `json:"proxy_device_limit"`
 	Protocol            string
 	ListenIP            string
 	ServerPort          int

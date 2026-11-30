@@ -2,12 +2,38 @@ package panel
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/cedar2025/xboard-node/internal/config"
 )
+
+func TestEmptyPanelResponseIsNotAnAuthoritativeSnapshot(t *testing.T) {
+	for _, body := range []string{"", "{}", "null"} {
+		ts, client := newTestServer(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("ETag", `"invalid-snapshot"`)
+			io.WriteString(w, body)
+		})
+		if _, err := client.GetUsers(); err == nil || client.userETag != "" {
+			t.Errorf("users response %q was accepted or cached: %v", body, err)
+		}
+		if _, err := client.GetMachineNodes(); err == nil {
+			t.Errorf("discovery response %q would remove live nodes", body)
+		}
+		ts.Close()
+	}
+	ts, client := newTestServer(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `{"nodes":[],"users":[]}`)
+	})
+	t.Cleanup(ts.Close)
+	users, userErr := client.GetUsers()
+	nodes, nodesErr := client.GetMachineNodes()
+	if userErr != nil || users == nil || len(users) != 0 || nodesErr != nil || nodes == nil || nodes.Nodes == nil || len(nodes.Nodes) != 0 {
+		t.Fatalf("explicit empty arrays must still take effect: users=%v (%v), nodes=%+v (%v)", users, userErr, nodes, nodesErr)
+	}
+}
 
 func newTestServer(handler http.HandlerFunc) (*httptest.Server, *Client) {
 	ts := httptest.NewServer(handler)
@@ -362,11 +388,11 @@ func TestReport_EmptyAliveSnapshotIsNotOmitted(t *testing.T) {
 
 func TestMachineDiscoveryAdvertisesOptionalPolicy(t *testing.T) {
 	ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
-		if got := r.Header.Get("X-Device-Policy"); got != "v5" {
-			t.Errorf("X-Device-Policy = %q, want v5", got)
+		if got := r.Header.Get("X-Device-Policy"); got != "v4" {
+			t.Errorf("X-Device-Policy = %q, want v4", got)
 		}
-		if got := r.Header.Get("X-Device-Leases"); got != "v1" {
-			t.Errorf("X-Device-Leases = %q, want v1", got)
+		if got := r.Header.Get("X-Device-Leases"); got != "" {
+			t.Errorf("node still advertised lease support: %q", got)
 		}
 		json.NewEncoder(w).Encode(MachineNodesResponse{Nodes: []MachineNode{{ID: 1, DevicePolicy: &DevicePolicy{Mode: "optional", Revision: "optional-1"}}}})
 	})

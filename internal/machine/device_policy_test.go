@@ -1,76 +1,66 @@
 package machine
 
 import (
+	"testing"
+
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/panel"
-	"testing"
 )
 
-func TestPolicyPreservesLegacyAndAppliesManagedSettings(t *testing.T) {
-	cfg := config.KernelConfig{StrictDeviceLeases: true, TrustedProxies: []string{"127.0.0.1/32"}}
-	if err := applyDevicePolicy(&cfg, nil); err != nil || !cfg.StrictDeviceLeases {
-		t.Fatal("legacy config changed", err)
+func TestLegacyLeasePoliciesBecomeTelemetryWithoutAcknowledgingEnforcement(t *testing.T) {
+	for _, policy := range []panel.DevicePolicy{
+		{Enabled: true},
+		{Mode: "strict", Revision: "old-strict", TrustedProxies: []string{"unavailable"}},
+		{Mode: "proxy_limit", Revision: "old-proxy-limit"},
+	} {
+		cfg := config.KernelConfig{DevicePolicyMode: "off", IgnoreNodeOptionalProxySource: true}
+		if err := applyDevicePolicy(&cfg, &policy); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.DevicePolicyMode != "optional" || cfg.StrictDeviceLeases || len(cfg.TrustedProxies) != 0 || cfg.DevicePolicyRevision != "" {
+			t.Fatalf("legacy request %+v enabled more than telemetry: %+v", policy, cfg)
+		}
+		key := policyKey(cfg)
+		if err := applyDevicePolicy(&cfg, &panel.DevicePolicy{Mode: "optional", Revision: "new"}); err != nil {
+			t.Fatal(err)
+		}
+		if policyKey(cfg) != key || cfg.DevicePolicyRevision != "new" {
+			t.Fatalf("moving to optional changed the listener policy or lost its revision: %+v", cfg)
+		}
 	}
-	p := &panel.DevicePolicy{Enabled: true, TrustedProxies: []string{"192.0.2.1/32", "2001:db8::1/128"}, Revision: "r1"}
-	if err := applyDevicePolicy(&cfg, p); err != nil {
+}
+
+func TestCompatibleProxyPolicyStillValidatesTrustedAddresses(t *testing.T) {
+	cfg := config.KernelConfig{DevicePolicyMode: "optional", DevicePolicyRevision: "original"}
+	for _, proxies := range [][]string{nil, {"0.0.0.0/0"}, {"::/0"}, {"not-an-ip"}} {
+		if err := applyDevicePolicy(&cfg, &panel.DevicePolicy{Mode: "compatible", TrustedProxies: proxies}); err == nil {
+			t.Fatalf("accepted invalid compatible proxy sources: %v", proxies)
+		}
+		if cfg.DevicePolicyMode != "optional" || cfg.DevicePolicyRevision != "original" {
+			t.Fatalf("invalid discovery changed the last policy: %+v", cfg)
+		}
+	}
+	policy := &panel.DevicePolicy{Mode: "compatible", TrustedProxies: []string{"192.0.2.1/32"}}
+	if err := applyDevicePolicy(&cfg, policy); err != nil {
 		t.Fatal(err)
 	}
-	if !cfg.StrictDeviceLeases || cfg.DevicePolicyRevision != "r1" || cfg.TrustedProxies[0] != "192.0.2.1/32" {
-		t.Fatal(cfg)
+	key := policyKey(cfg)
+	policy.TrustedProxies[0] = "192.0.2.2/32"
+	if policyKey(cfg) != key {
+		t.Fatal("runtime policy must not alias the panel's slice")
 	}
-	p.TrustedProxies[0] = "changed"
-	if cfg.TrustedProxies[0] == "changed" {
-		t.Fatal("policy aliases config")
+	if err := applyDevicePolicy(&cfg, policy); err != nil || policyKey(cfg) == key {
+		t.Fatal("changing trusted sources should change the effective listener policy", err)
 	}
-	if err := applyDevicePolicy(&cfg, &panel.DevicePolicy{Revision: "r2"}); err != nil || cfg.StrictDeviceLeases {
-		t.Fatal("disable failed", err)
-	}
-}
-func TestInvalidPolicyDoesNotMutateLocalConfig(t *testing.T) {
-	for _, p := range []panel.DevicePolicy{
-		{Enabled: true, Revision: "r"},
-		{Enabled: true, Revision: "r", TrustedProxies: []string{"0.0.0.0/0"}},
-		{Enabled: true, Revision: "r", TrustedProxies: []string{"::/0"}},
-		{Enabled: true, Revision: "r", TrustedProxies: []string{"not-an-ip"}},
-		{Enabled: true, TrustedProxies: []string{"192.0.2.1/32"}},
-	} {
-		cfg := config.KernelConfig{DevicePolicyRevision: "old"}
-		if err := applyDevicePolicy(&cfg, &p); err == nil {
-			t.Fatal("accepted invalid policy", p)
-		}
-		if cfg.DevicePolicyRevision != "old" {
-			t.Fatal("partial mutation")
-		}
-	}
-}
-func TestPolicyChangeTriggersDifferentDiscoveryKey(t *testing.T) {
-	a := panel.MachineNode{ID: 1, DevicePolicy: &panel.DevicePolicy{Enabled: true, Revision: "r1", TrustedProxies: []string{"192.0.2.1/32"}}}
-	b := a
-	b.DevicePolicy = &panel.DevicePolicy{Enabled: true, Revision: "r2", TrustedProxies: []string{"192.0.2.2/32"}}
-	if policyKey(a) == policyKey(b) {
-		t.Fatal("change not detected")
+	if err := applyDevicePolicy(&cfg, nil); err != nil || cfg.DevicePolicyMode != "compatible" {
+		t.Fatal("missing discovery policy did not preserve the local setting", err)
 	}
 	done := make(chan struct{})
 	if nodeExited(done) {
-		t.Fatal("running considered exited")
+		t.Fatal("running service considered exited")
 	}
 	close(done)
 	if !nodeExited(done) {
-		t.Fatal("exit not detected")
-	}
-}
-
-func TestOptionalPolicyForMachineDoesNotUseTrustedProxies(t *testing.T) {
-	for _, mode := range []string{"optional", "proxy_limit"} {
-		t.Run(mode, func(t *testing.T) {
-			cfg := config.KernelConfig{IgnoreNodeOptionalProxySource: true, StrictDeviceLeases: true, TrustedProxies: []string{"127.0.0.1/32"}}
-			policy := &panel.DevicePolicy{Mode: mode, Revision: "policy-1"}
-			if err := applyDevicePolicy(&cfg, policy); err != nil {
-				t.Fatal(err)
-			}
-			if cfg.DevicePolicyMode != mode || cfg.StrictDeviceLeases || len(cfg.TrustedProxies) != 0 || !cfg.IgnoreNodeOptionalProxySource || cfg.DevicePolicyRevision != "policy-1" {
-				t.Fatalf("unexpected policy config: %+v", cfg)
-			}
-		})
+		t.Fatal("closed service not detected")
 	}
 }

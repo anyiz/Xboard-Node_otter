@@ -18,7 +18,6 @@ import (
 	"github.com/cedar2025/xboard-node/internal/cert/dnsproviders"
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/controlplane"
-	"github.com/cedar2025/xboard-node/internal/devicelease"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/kernel/singbox"
 	"github.com/cedar2025/xboard-node/internal/kernel/xray"
@@ -76,7 +75,8 @@ type Service struct {
 	machineMailboxCh <-chan struct{}
 
 	// metricsMu protects the state shared by the main loop and buildMetrics.
-	metricsMu sync.RWMutex
+	metricsMu            sync.RWMutex
+	devicePolicyRevision string
 }
 
 // pullResult carries the outcome of an async pullViaAPI back to the main goroutine.
@@ -139,17 +139,6 @@ func NewWithControlPlane(cfg *config.Config, cp controlplane.ControlPlane) *Serv
 
 func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 	certMgr := cert.NewManager(cfg.Cert)
-	if cfg.Kernel.StrictDeviceLeases {
-		cfg.Kernel.LeaseManager = devicelease.New(&devicelease.Client{URL: cfg.Panel.URL, Token: cfg.Panel.Token, NodeID: cfg.Panel.NodeID, MachineID: cfg.Panel.MachineID})
-	}
-	if !cfg.IsStandalone() && !cfg.Kernel.StrictDeviceLeases && cfg.Kernel.DevicePolicyMode != "compatible" &&
-		(!cfg.Kernel.IgnoreNodeOptionalProxySource || cfg.Kernel.DevicePolicyMode == "proxy_limit") {
-		cfg.Kernel.ProxyDeviceLeaseManager = devicelease.New(&devicelease.Client{
-			URL: cfg.Panel.URL, Token: cfg.Panel.Token, NodeID: cfg.Panel.NodeID, MachineID: cfg.Panel.MachineID,
-			ProxyDeviceLimit: true,
-		})
-	}
-
 	var k kernel.Kernel
 	switch cfg.Kernel.Type {
 	case "singbox":
@@ -165,31 +154,29 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 	st := limiter.NewSpeedTracker(l)
 
 	return &Service{
-		cfg:          cfg,
-		source:       cp,
-		sink:         cp,
-		kernel:       k,
-		tracker:      tracker.New(),
-		limiter:      l,
-		speedTracker: st,
-		cert:         certMgr,
-		wsEvents:     make(chan controlplane.Event, 16),
-		wsStatusCh:   make(chan controlplane.StatusChange, 4),
-		pullResults:  make(chan pullResult, 1),
+		cfg:                  cfg,
+		devicePolicyRevision: cfg.Kernel.DevicePolicyRevision,
+		source:               cp,
+		sink:                 cp,
+		kernel:               k,
+		tracker:              tracker.New(),
+		limiter:              l,
+		speedTracker:         st,
+		cert:                 certMgr,
+		wsEvents:             make(chan controlplane.Event, 16),
+		wsStatusCh:           make(chan controlplane.StatusChange, 4),
+		pullResults:          make(chan pullResult, 1),
 	}
 }
 
+// SetDevicePolicyRevision updates the acknowledgement without restarting an unchanged listener.
+func (s *Service) SetDevicePolicyRevision(revision string) {
+	s.metricsMu.Lock()
+	s.devicePolicyRevision = revision
+	s.metricsMu.Unlock()
+}
+
 func (s *Service) Run(ctx context.Context) error {
-	leaseManager := s.cfg.Kernel.LeaseManager
-	if leaseManager == nil {
-		leaseManager = s.cfg.Kernel.ProxyDeviceLeaseManager
-	}
-	if leaseManager != nil {
-		leaseCtx, cancel := context.WithCancel(ctx)
-		defer leaseManager.Close()
-		defer cancel()
-		go leaseManager.Run(leaseCtx)
-	}
 	// Start cert manager (handles auto-TLS or manual cert verification)
 	if err := s.cert.Start(ctx); err != nil {
 		return fmt.Errorf("cert manager: %w", err)
@@ -268,7 +255,6 @@ func (s *Service) Run(ctx context.Context) error {
 func (s *Service) initialSetup(ctx context.Context) error {
 	// Register speed limit lookup with kernel unconditionally (before push/poll branch).
 	s.kernel.SetSpeedLimitFunc(s.speedTracker.GetLimiter)
-	s.kernel.SetDeviceLimitFunc(s.limiter.GetDeviceLimitByUUID)
 
 	bootstrap, err := s.source.Initial(ctx, s.wsMetrics, s.wsEvents, s.wsStatusCh)
 	if err != nil {
@@ -479,6 +465,7 @@ func (s *Service) handleWSStatus(ctx context.Context, status controlplane.Status
 		// After reconnect, proactively pull once to ensure we haven't missed
 		// any updates during the disconnection window.
 		s.pullViaAPIAsync(ctx)
+		s.sendDeviceBatch()
 	} else {
 		s.metricsMu.Lock()
 		if s.wsDisconnectAt.IsZero() {
@@ -490,8 +477,6 @@ func (s *Service) handleWSStatus(ctx context.Context, status controlplane.Status
 		} else {
 			nlog.Core().Info("ws disconnected")
 		}
-		// Clear global device state on disconnect
-		s.kernel.ClearGlobalDevices()
 		s.pullViaAPIAsync(ctx)
 	}
 }
@@ -603,10 +588,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		s.applyUserDelta(ctx, event.DeltaAction, event.DeltaUsers)
 
 	case controlplane.EventSyncDevices:
-		// Sync global device state
-		if event.DeviceUsers != nil {
-			s.kernel.UpdateGlobalDevices(event.DeviceUsers)
-		}
+		// Older panels still send this snapshot. It does not control admission.
 
 	default:
 		nlog.Core().Debug(fmt.Sprintf("unknown ws event: %v", event.Type))
@@ -992,7 +974,7 @@ func (s *Service) pushReportAsync() {
 	}
 
 	traffic := s.tracker.FlushTraffic()
-	aliveIPs, online := s.deviceSnapshot()
+	aliveIPs, online := s.tracker.FlushAliveIPs(), s.tracker.CurrentOnline()
 	status := monitor.Collect()
 	metrics := s.buildMetrics(status)
 	metrics["kernel_status"] = s.kernel.IsRunning()
@@ -1018,7 +1000,7 @@ func (s *Service) pushReportSync() {
 		return
 	}
 	traffic := s.tracker.FlushTraffic()
-	aliveIPs, online := s.deviceSnapshot()
+	aliveIPs, online := s.tracker.FlushAliveIPs(), s.tracker.CurrentOnline()
 	status := monitor.Collect()
 	metrics := s.buildMetrics(status)
 	metrics["kernel_status"] = s.kernel.IsRunning()
@@ -1036,30 +1018,26 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 	lastUsers := s.lastUsers
 	appliedConfig := s.appliedState.Config
 	wsClient := s.wsClient
+	revision := s.devicePolicyRevision
 	s.metricsMu.RUnlock()
 
 	m := make(map[string]interface{})
 	optionalActive := kernel.UsesOptionalProxy(s.cfg.Kernel, appliedConfig) && s.kernel.IsRunning()
-	proxyLimitActive := s.proxyDeviceLimitActive(appliedConfig)
 	m["optional_proxy_source_active"] = optionalActive
-	m["proxy_device_limit_active"] = proxyLimitActive
-	if (s.cfg.Kernel.DevicePolicyMode != "optional" && s.cfg.Kernel.DevicePolicyMode != "proxy_limit") ||
-		(s.cfg.Kernel.DevicePolicyMode == "optional" && optionalActive) || proxyLimitActive {
-		m["device_policy_revision"] = s.cfg.Kernel.DevicePolicyRevision
+	m["proxy_device_limit_active"] = false
+	if revision != "" && (s.cfg.Kernel.DevicePolicyMode != "optional" || optionalActive) {
+		m["device_policy_revision"] = revision
 	}
-	activeUsers := len(s.tracker.CurrentOnline())
+	// Always send a complete source snapshot, including an empty object.
+	sources := map[int][]string{}
 	if optionalActive {
-		sources := map[int][]string{}
-		if proxyLimitActive {
-			sources = s.proxyDeviceIPs()
-			activeUsers = len(sources)
-		} else if reporter, ok := s.kernel.(kernel.OptionalProxyReporter); ok {
+		if reporter, ok := s.kernel.(kernel.OptionalProxyReporter); ok {
 			if snapshot := reporter.OptionalProxySources(); snapshot != nil {
 				sources = snapshot
 			}
 		}
-		m["optional_proxy_sources"] = sources
 	}
+	m["optional_proxy_sources"] = sources
 
 	m["uptime"] = status.Uptime
 	m["goroutines"] = status.Goroutines
@@ -1067,7 +1045,7 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 	// Active connections (last measured during tracker.Process()).
 	m["active_connections"] = s.tracker.ActiveConnections()
 	m["total_connections"] = s.tracker.TotalConnections()
-	m["active_users"] = activeUsers
+	m["active_users"] = len(s.tracker.CurrentOnline())
 	m["total_users"] = len(lastUsers)
 
 	// Speed
@@ -1112,51 +1090,11 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 		"connected": wsConnected,
 	}
 
-	// Limiter metrics.
-	if s.cfg.Kernel.LeaseManager != nil {
-		m["device_leases"] = s.cfg.Kernel.LeaseManager.Metrics()
-	} else if proxyLimitActive {
-		m["device_leases"] = s.cfg.Kernel.ProxyDeviceLeaseManager.Metrics()
-	}
-	lm := s.limiter.SnapshotMetrics()
 	m["limits"] = map[string]interface{}{
-		"device_limit_events": lm.DeviceLimitEvents,
 		"speed_limited_users": s.speedTracker.LimitedUserCount(),
 	}
 
 	return m
-}
-
-func (s *Service) proxyDeviceLimitActive(applied *model.NodeSpec) bool {
-	return s.cfg.Kernel.ProxyDeviceLeaseManager != nil && kernel.UsesProxyDeviceLimit(s.cfg.Kernel, applied) && s.kernel.IsRunning()
-}
-
-func (s *Service) proxyDeviceIPs() map[int][]string {
-	if reporter, ok := s.kernel.(kernel.ProxyDeviceReporter); ok {
-		if ips := reporter.ProxyDeviceIPs(); ips != nil {
-			return ips
-		}
-	}
-	return map[int][]string{}
-}
-
-func (s *Service) deviceSnapshot() (map[int][]string, map[int]int) {
-	s.metricsMu.RLock()
-	applied := s.appliedState.Config
-	s.metricsMu.RUnlock()
-	if s.proxyDeviceLimitActive(applied) {
-		ips := s.proxyDeviceIPs()
-		return ips, countDeviceIPs(ips)
-	}
-	return s.tracker.FlushAliveIPs(), s.tracker.CurrentOnline()
-}
-
-func countDeviceIPs(ips map[int][]string) map[int]int {
-	online := make(map[int]int, len(ips))
-	for uid, addresses := range ips {
-		online[uid] = len(addresses)
-	}
-	return online
 }
 
 // computeConfigHash returns a deterministic hash of the node config.
@@ -1189,8 +1127,6 @@ func computeUserHash(users []model.UserSpec) string {
 		io.WriteString(h, u.UUID)
 		binary.LittleEndian.PutUint64(buf[:], uint64(u.SpeedLimit))
 		h.Write(buf[:])
-		binary.LittleEndian.PutUint64(buf[:], uint64(u.DeviceLimit))
-		h.Write(buf[:])
 	}
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
@@ -1203,7 +1139,7 @@ func (s *Service) sendDeviceBatch() {
 		return
 	}
 
-	devices, _ := s.deviceSnapshot()
+	devices := s.tracker.FlushAliveIPs()
 	// Unchanged and empty snapshots renew or clear panel state.
 	s.sink.ReportDevices(s.wsClient, devices)
 	if statusPush, ok := s.wsClient.(interface{ SendNodeStatus(map[string]interface{}) }); ok {

@@ -273,6 +273,9 @@ func (c *Client) GetUsers() ([]User, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&usersResp); err != nil {
 		return nil, fmt.Errorf("decode: %w", err)
 	}
+	if usersResp.Users == nil {
+		return nil, fmt.Errorf("user snapshot missing users array")
+	}
 
 	if etag := resp.Header.Get("ETag"); etag != "" {
 		c.userETag = etag
@@ -337,6 +340,9 @@ func (c *Client) GetMachineNodes() (*MachineNodesResponse, error) {
 	var out MachineNodesResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, fmt.Errorf("decode machine nodes: %w", err)
+	}
+	if out.Nodes == nil {
+		return nil, fmt.Errorf("machine discovery missing nodes array")
 	}
 	return &out, nil
 }
@@ -435,8 +441,7 @@ func (c *Client) doRequest(method, path string, body []byte, ifNoneMatch string)
 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("X-Device-Leases", "v1")
-	req.Header.Set("X-Device-Policy", "v5")
+	req.Header.Set("X-Device-Policy", "v4")
 	if ifNoneMatch != "" {
 		req.Header.Set("If-None-Match", ifNoneMatch)
 	}

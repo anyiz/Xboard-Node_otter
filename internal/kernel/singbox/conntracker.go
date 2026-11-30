@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"net"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,17 +15,8 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"golang.org/x/time/rate"
 
-	"github.com/cedar2025/xboard-node/internal/devicelease"
 	"github.com/cedar2025/xboard-node/internal/kernel"
-	"github.com/cedar2025/xboard-node/internal/nlog"
 )
-
-// ipPool caches ipSnapshot maps to reduce allocations.
-var ipPool = sync.Pool{
-	New: func() interface{} {
-		return make(map[string]struct{}, 16)
-	},
-}
 
 // ─── Per-user statistics ────────────────────────────────────────────────────
 
@@ -61,38 +51,6 @@ func (u *userStats) removeConn(sourceIP string) {
 	u.mu.Unlock()
 }
 
-// distinctIPs returns the number of distinct IPs currently connected.
-func (u *userStats) distinctIPs() int {
-	u.mu.Lock()
-	n := len(u.ips)
-	u.mu.Unlock()
-	return n
-}
-
-// ipSnapshot returns a pooled copy of the current IP set.
-func (u *userStats) ipSnapshot() map[string]struct{} {
-	cp := ipPool.Get().(map[string]struct{})
-	for k := range cp {
-		delete(cp, k)
-	}
-	u.mu.Lock()
-	for ip := range u.ips {
-		cp[ip] = struct{}{}
-	}
-	u.mu.Unlock()
-	return cp
-}
-
-// releaseIPSnapshot returns the snapshot to pool.
-// Large maps are discarded to prevent memory bloat.
-func releaseIPSnapshot(m map[string]struct{}) {
-	// Discard large maps to prevent pool memory bloat
-	if len(m) > 64 {
-		return
-	}
-	ipPool.Put(m)
-}
-
 // aliveIPList returns the set of alive IPs as a boolean map (for reporting).
 func (u *userStats) aliveIPList() map[string]bool {
 	u.mu.Lock()
@@ -110,7 +68,7 @@ func (u *userStats) aliveIPList() map[string]bool {
 // ─── ConnTracker ────────────────────────────────────────────────────────────
 
 // ConnTracker provides per-user traffic counting, alive IP tracking, device
-// limit gate-keeping, and per-user speed limiting for the sing-box kernel.
+// and per-user speed limiting for the sing-box kernel.
 //
 // Architecture: instead of maintaining a per-connection map (O(connections)),
 // it maintains per-user atomic counters and IP refcount sets (O(users)).
@@ -126,7 +84,6 @@ func (u *userStats) aliveIPList() map[string]bool {
 //   - Per-connection rate limit token accumulation (amortized WaitN)
 type ConnTracker struct {
 	proxySources kernel.ProxySourceReports
-	leases       *devicelease.Manager
 	usersMu      sync.RWMutex
 	users        map[int]*userStats  // userID → stats
 	uuidMap      map[string]int      // UUID → userID (for lookup in RoutedConnection)
@@ -136,34 +93,20 @@ type ConnTracker struct {
 
 	// speedLimitFunc resolves a user UUID to a *rate.Limiter.
 	speedLimitFunc atomic.Pointer[func(uuid string) *rate.Limiter]
-
-	// deviceLimitFunc resolves a user UUID to their device limit.
-	deviceLimitFunc atomic.Pointer[func(uuid string) (int, bool)]
-
-	// Multi-node device state from panel
-	globalDevices    map[int]map[string]bool // userID → IP → exists
-	globalMu         sync.RWMutex
-	globalLastUpdate time.Time
 }
 
 // NewConnTracker creates a tracker.
 func NewConnTracker(_ int) *ConnTracker {
 	return &ConnTracker{
-		users:         make(map[int]*userStats),
-		uuidMap:       make(map[string]int),
-		connMap:       make(map[string]net.Conn),
-		globalDevices: make(map[int]map[string]bool),
+		users:   make(map[int]*userStats),
+		uuidMap: make(map[string]int),
+		connMap: make(map[string]net.Conn),
 	}
 }
 
 // SetSpeedLimitFunc configures the per-user speed limit lookup.
 func (t *ConnTracker) SetSpeedLimitFunc(fn func(uuid string) *rate.Limiter) {
 	t.speedLimitFunc.Store(&fn)
-}
-
-// SetDeviceLimitFunc configures the per-user device limit lookup for gate-keeping.
-func (t *ConnTracker) SetDeviceLimitFunc(fn func(uuid string) (int, bool)) {
-	t.deviceLimitFunc.Store(&fn)
 }
 
 // SetUserMap replaces the UUID→userID mapping and ensures per-user stats
@@ -180,35 +123,10 @@ func (t *ConnTracker) SetUserMap(m map[string]int) {
 	t.usersMu.Unlock()
 }
 
-// UpdateGlobalDevices syncs global device state from panel.
-func (t *ConnTracker) UpdateGlobalDevices(users map[int][]string) {
-	t.globalMu.Lock()
-	t.globalDevices = make(map[int]map[string]bool, len(users))
-	for uid, ips := range users {
-		m := make(map[string]bool, len(ips))
-		for _, ip := range ips {
-			m[ip] = true
-		}
-		t.globalDevices[uid] = m
-	}
-	t.globalLastUpdate = time.Now()
-	t.globalMu.Unlock()
-	nlog.Core().Debug("global device state updated", "users", len(users))
-}
-
-// ClearGlobalDevices resets global device state (on WS disconnect).
-func (t *ConnTracker) ClearGlobalDevices() {
-	t.globalMu.Lock()
-	t.globalDevices = make(map[int]map[string]bool)
-	t.globalLastUpdate = time.Time{}
-	t.globalMu.Unlock()
-	nlog.Core().Debug("global device state cleared")
-}
-
 // ─── adapter.ConnectionTracker ──────────────────────────────────────────────
 
 // RoutedConnection wraps a TCP conn to count bytes per-user, track IPs,
-// and optionally rate-limit. Gate-keeps device limits at connection time.
+// and optionally rate-limit.
 func (t *ConnTracker) RoutedConnection(
 	ctx context.Context, conn net.Conn,
 	metadata adapter.InboundContext,
@@ -221,18 +139,6 @@ func (t *ConnTracker) RoutedConnection(
 	uid := t.uuidMap[uuid]
 	us := t.users[uid]
 	t.usersMu.RUnlock()
-
-	// Device limit gate-keeping
-	if dlf := t.deviceLimitFunc.Load(); dlf != nil && t.leases == nil && listener.ProxyDeviceAdmissionFromContext(ctx) == nil {
-		if limit, hasLimit := (*dlf)(uuid); hasLimit {
-			if t.checkDeviceGate(us, uid, sourceIP, limit) {
-				nlog.Core().Info("singbox: device limit gate-keep, rejecting connection",
-					"user", uuid, "ip", sourceIP, "limit", limit)
-				conn.Close()
-				return conn
-			}
-		}
-	}
 
 	// Register connection
 	if us != nil {
@@ -273,10 +179,6 @@ func (t *ConnTracker) RoutedPacketConnection(
 	metadata adapter.InboundContext,
 	_ adapter.Rule, _ adapter.Outbound,
 ) N.PacketConn {
-	if t.leases != nil {
-		conn.Close()
-		return conn
-	}
 	uuid := metadata.User
 	sourceIP := metadata.Source.Addr.String()
 
@@ -284,18 +186,6 @@ func (t *ConnTracker) RoutedPacketConnection(
 	uid := t.uuidMap[uuid]
 	us := t.users[uid]
 	t.usersMu.RUnlock()
-
-	// Device limit gate-keeping
-	if dlf := t.deviceLimitFunc.Load(); dlf != nil && listener.ProxyDeviceAdmissionFromContext(ctx) == nil {
-		if limit, hasLimit := (*dlf)(uuid); hasLimit {
-			if t.checkDeviceGate(us, uid, sourceIP, limit) {
-				nlog.Core().Info("singbox: device limit gate-keep, rejecting UDP connection",
-					"user", uuid, "ip", sourceIP, "limit", limit)
-				conn.Close()
-				return conn
-			}
-		}
-	}
 
 	if us != nil {
 		us.addConn(sourceIP)
@@ -319,89 +209,6 @@ func (t *ConnTracker) RoutedPacketConnection(
 		limiter:            lim,
 		ctx:                ctx,
 	}
-}
-
-// checkDeviceGate rejects connections exceeding device limit.
-// Strategy: merge local + global state when fresh; local-only when stale.
-func (t *ConnTracker) checkDeviceGate(us *userStats, userID int, sourceIP string, limit int) bool {
-	if us == nil || limit <= 0 {
-		return false
-	}
-
-	us.mu.RLock()
-	localIPs := make(map[string]bool, len(us.ips))
-	for ip := range us.ips {
-		localIPs[ip] = true
-	}
-	localCount := len(us.ips)
-	us.mu.RUnlock()
-
-	// Already known locally
-	if localIPs[sourceIP] {
-		return false
-	}
-
-	// Check global state freshness
-	t.globalMu.RLock()
-	globalStale := time.Since(t.globalLastUpdate) > 60*time.Second
-	globalIPs := t.globalDevices[userID]
-	t.globalMu.RUnlock()
-
-	// Stale or missing global state → local-only check
-	if globalStale || globalIPs == nil {
-		if localCount < limit {
-			return false
-		}
-		ipList := make([]string, 0, localCount+1)
-		for ip := range localIPs {
-			ipList = append(ipList, ip)
-		}
-		ipList = append(ipList, sourceIP)
-		sort.Strings(ipList)
-		for i := 0; i < limit && i < len(ipList); i++ {
-			if ipList[i] == sourceIP {
-				return false
-			}
-		}
-		nlog.Core().Debug("device limit: local over limit, rejecting",
-			"userID", userID, "ip", sourceIP, "localIPs", localCount, "limit", limit)
-		return true
-	}
-
-	// Known globally (from other node)
-	if globalIPs[sourceIP] {
-		return false
-	}
-
-	// Merge local + global
-	allIPs := make(map[string]bool)
-	for ip := range localIPs {
-		allIPs[ip] = true
-	}
-	for ip := range globalIPs {
-		allIPs[ip] = true
-	}
-
-	if len(allIPs) < limit {
-		return false
-	}
-
-	// Over limit → lexicographic selection
-	ipList := make([]string, 0, len(allIPs)+1)
-	for ip := range allIPs {
-		ipList = append(ipList, ip)
-	}
-	ipList = append(ipList, sourceIP)
-	sort.Strings(ipList)
-
-	for i := 0; i < limit && i < len(ipList); i++ {
-		if ipList[i] == sourceIP {
-			return false
-		}
-	}
-	nlog.Core().Debug("device limit: total over limit, rejecting",
-		"userID", userID, "ip", sourceIP, "totalIPs", len(allIPs), "limit", limit)
-	return true
 }
 
 func (t *ConnTracker) nextID() string {

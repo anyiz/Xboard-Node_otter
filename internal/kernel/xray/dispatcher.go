@@ -2,9 +2,8 @@ package xray
 
 import (
 	"context"
-	"errors"
+	"net/netip"
 	"reflect"
-	"sort"
 	"sync"
 	"sync/atomic"
 	_ "unsafe"
@@ -18,31 +17,24 @@ import (
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 
-	"github.com/cedar2025/xboard-node/internal/devicelease"
 	"github.com/cedar2025/xboard-node/internal/kernel"
-	"github.com/cedar2025/xboard-node/internal/nlog"
 )
 
-// Access xray's internal config creator registry so we can replace the
-// default dispatcher factory with ours. This runs AFTER xray's init()
-// functions because our package imports xray (dependency order guarantee).
+// The core dispatcher factory is replaced after xray-core's init functions.
 //
 //go:linkname typeCreatorRegistry github.com/xtls/xray-core/common.typeCreatorRegistry
 var typeCreatorRegistry map[reflect.Type]common.ConfigCreator
 
 var origDispatcherFactory common.ConfigCreator
-
-// globalLimitDispatcher is set when the factory creates a LimitDispatcher.
-// The Xray kernel reads it to configure limits and get connections.
-var globalLimitDispatcher atomic.Pointer[LimitDispatcher]
+var globalConnectionDispatcher atomic.Pointer[connectionDispatcher]
 
 func init() {
 	configType := reflect.TypeOf((*xrayDispatcher.Config)(nil))
 	origDispatcherFactory = typeCreatorRegistry[configType]
-	typeCreatorRegistry[configType] = limitDispatcherFactory
+	typeCreatorRegistry[configType] = connectionDispatcherFactory
 }
 
-func limitDispatcherFactory(ctx context.Context, config interface{}) (interface{}, error) {
+func connectionDispatcherFactory(ctx context.Context, config interface{}) (interface{}, error) {
 	orig, err := origDispatcherFactory(ctx, config)
 	if err != nil {
 		return nil, err
@@ -51,395 +43,115 @@ func limitDispatcherFactory(ctx context.Context, config interface{}) (interface{
 	if !ok {
 		return orig, nil
 	}
-	ld := &LimitDispatcher{
-		inner:      orig,
-		innerDisp:  inner,
-		limitedIPs: make(map[string]map[string]int),
-	}
-	globalLimitDispatcher.Store(ld)
-	nlog.Core().Debug("xray: limit dispatcher installed")
-	return ld, nil
+	dispatcher := &connectionDispatcher{inner: inner}
+	globalConnectionDispatcher.Store(dispatcher)
+	return dispatcher, nil
 }
 
-// LimitDispatcher wraps xray's DefaultDispatcher to enforce per-user
-// admission checks before a request is dispatched into xray-core.
-//
-// It intentionally does NOT mutate transport.Link.Reader/Writer. Xray's
-// mux/XUDP close path requires the original concrete *pipe.Reader to remain
-// intact, so the dispatcher is limited to gate-keeping and safe connection
-// lifecycle bookkeeping.
-type LimitDispatcher struct {
+// connectionDispatcher tracks authenticated sessions without changing route or source metadata.
+// Its writer wrapper preserves the concrete pipe reader required by Mux and XUDP.
+type connectionDispatcher struct {
+	inner        routing.Dispatcher
 	proxySources kernel.ProxySourceReports
-	leases       *devicelease.Manager
-	credentials  map[string]string
-	inner        interface{}        // original DefaultDispatcher (Feature + Dispatcher)
-	innerDisp    routing.Dispatcher // same object, typed as Dispatcher
+	socketIPs    kernel.ProxySourceReports
+	connCount    atomic.Int64
 
-	// limitedUsers: users with device limit > 0, protected by mu.
-	// Needs deterministic IP ordering for kick decisions.
-	mu           sync.RWMutex
-	limitedIPs   map[string]map[string]int // email → sourceIP → refcount
-	deviceLimits map[string]int            // email → max devices
-	emailToUID   map[string]int            // email → panel user ID
-
-	// unlimitedIPs: users without device limit — sync.Map for lock-free access.
-	// Each entry is *ipCounter{ips sync.Map}.
-	unlimitedIPs sync.Map // email → *ipCounter
-
-	connCount atomic.Int64 // total active connections tracked by dispatcher
+	mu         sync.RWMutex
+	emailToUID map[string]int
 }
 
-// ipCounter tracks IPs for unlimited users without any lock.
-type ipCounter struct {
-	ips sync.Map // sourceIP → *atomic.Int64 (refcount)
-}
-
-// aliveIPs returns a snapshot of distinct IPs.
-func (ic *ipCounter) aliveIPs() map[string]bool {
-	result := make(map[string]bool)
-	ic.ips.Range(func(key, _ interface{}) bool {
-		if rv, ok := ic.ips.Load(key); ok && rv.(*atomic.Int64).Load() > 0 {
-			result[key.(string)] = true
-		}
-		return true
-	})
-	return result
-}
-
-// ─── routing.Dispatcher ──────────────────────────────────────────────────────
-
-func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
-	if err := d.AuthorizeProxyDevice(ctx); err != nil {
-		return nil, err
-	}
-	lease, leaseErr := d.authorizeStrict(ctx, dest)
-	if leaseErr != nil {
-		return nil, leaseErr
-	}
-	email, sourceIP, isTCP, err := d.identifyAndCheck(ctx, dest)
+func (d *connectionDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
+	link, err := d.inner.Dispatch(ctx, dest)
 	if err != nil {
-		if lease != nil {
-			lease.Close()
-		}
 		return nil, err
 	}
-
-	link, err := d.innerDisp.Dispatch(ctx, dest)
-	if err != nil {
-		if lease != nil {
-			lease.Close()
-		}
-		if email != "" && isTCP {
-			d.delConn(email, sourceIP)
-		}
-		return nil, err
-	}
-
-	if email != "" {
-		d.trackLink(ctx, link, email, sourceIP, isTCP)
-	}
-	guardLink(link, lease)
+	d.trackLink(ctx, link, dest)
 	return link, nil
 }
 
-func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *transport.Link) error {
-	if err := d.AuthorizeProxyDevice(ctx); err != nil {
-		return err
-	}
-	lease, leaseErr := d.authorizeStrict(ctx, dest)
-	if leaseErr != nil {
-		return leaseErr
-	}
-	email, sourceIP, isTCP, err := d.identifyAndCheck(ctx, dest)
-	if err != nil {
-		if lease != nil {
-			lease.Close()
-		}
-		return err
-	}
-
-	if email != "" {
-		d.trackLink(ctx, link, email, sourceIP, isTCP)
-	}
-	guardLink(link, lease)
-	err = d.innerDisp.DispatchLink(ctx, dest, link)
-	if err != nil && lease != nil {
-		lease.Close()
+func (d *connectionDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *transport.Link) error {
+	finish := d.trackLink(ctx, link, dest)
+	err := d.inner.DispatchLink(ctx, dest, link)
+	if err != nil && finish != nil {
+		finish()
 	}
 	return err
 }
 
-// identifyAndCheck extracts user identity from the session context, enforces
-// device limits, and returns the user's email, source IP, and TCP flag.
-// Returns a non-nil error only when the connection should be rejected.
-func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destination) (email, sourceIP string, isTCP bool, err error) {
-	si := session.InboundFromContext(ctx)
-	if si == nil || si.User == nil || len(si.User.Email) == 0 {
-		return "", "", false, nil
+// TrackMuxSource observes the authenticated TCP carrier even when XUDP
+// reattaches an existing stream without dispatching a new link.
+func (d *connectionDispatcher) TrackMuxSource(ctx context.Context) {
+	uid := d.userID(session.InboundFromContext(ctx))
+	if release := d.proxySources.Track(uid, internet.OptionalProxySource(ctx)); release != nil {
+		context.AfterFunc(ctx, release)
 	}
-	email = si.User.Email
-	sourceIP = si.Source.Address.IP().String()
-	if internet.ProxyDeviceAdmissionFromContext(ctx) != nil {
-		// V5 device state is tracked on the carrier. Keep the actual session source intact.
-		return email, sourceIP, false, nil
-	}
-	isTCP = dest.Network == net.Network_TCP
-
-	if d.checkDeviceLimit(email, sourceIP, isTCP) {
-		nlog.Core().Debug("xray: device limit exceeded", "email", email, "ip", sourceIP)
-		return "", "", false, errors.New("device limit exceeded for " + email)
-	}
-	return email, sourceIP, isTCP, nil
 }
 
-// trackLink records connection lifecycle without mutating xray-core owned
-// transport primitives. This keeps mux/XUDP compatible while still allowing
-// the dispatcher to release device-limit state when the link closes.
-func (d *LimitDispatcher) trackLink(ctx context.Context, link *transport.Link, email, sourceIP string, isTCP bool) {
-	d.connCount.Add(1)
-	var stopTracking func() bool
-	var releaseProxySource func()
-	if claimed := internet.OptionalProxySource(ctx); claimed.IsValid() && internet.ProxyDeviceAdmissionFromContext(ctx) == nil {
-		d.mu.RLock()
-		uid := d.emailToUID[email]
-		d.mu.RUnlock()
-		releaseProxySource = d.proxySources.Track(uid, claimed)
-		if releaseProxySource != nil {
-			stopTracking = context.AfterFunc(ctx, releaseProxySource)
-		}
+func (d *connectionDispatcher) trackLink(ctx context.Context, link *transport.Link, dest net.Destination) func() {
+	inbound := session.InboundFromContext(ctx)
+	if inbound == nil || inbound.User == nil || inbound.User.Email == "" {
+		return nil
 	}
 
-	onClose := func() {
-		if stopTracking != nil && stopTracking() {
-			releaseProxySource()
+	uid := d.userID(inbound)
+	var releaseSocket func()
+	if dest.Network == net.Network_TCP && inbound.Source.Address != nil {
+		if address, ok := netip.AddrFromSlice(inbound.Source.Address.IP()); ok {
+			releaseSocket = d.socketIPs.Track(uid, address.Unmap())
 		}
-		if isTCP {
-			d.delConn(email, sourceIP)
+	}
+	releaseProxy := d.proxySources.Track(uid, internet.OptionalProxySource(ctx))
+	d.connCount.Add(1)
+
+	release := sync.OnceFunc(func() {
+		if releaseSocket != nil {
+			releaseSocket()
+		}
+		if releaseProxy != nil {
+			releaseProxy()
 		}
 		d.connCount.Add(-1)
+	})
+	stop := context.AfterFunc(ctx, release)
+	finish := func() {
+		stop()
+		release()
 	}
-
-	link.Writer = &closeTrackingWriter{
-		Writer:  link.Writer,
-		onClose: onClose,
-	}
+	link.Writer = &closeTrackingWriter{Writer: link.Writer, onClose: finish}
+	return finish
 }
 
-// ─── features.Feature (delegated) ───────────────────────────────────────────
-
-func (d *LimitDispatcher) Type() interface{} { return routing.DispatcherType() }
-
-func (d *LimitDispatcher) Start() error {
-	if s, ok := d.inner.(interface{ Start() error }); ok {
-		return s.Start()
+func (d *connectionDispatcher) userID(inbound *session.Inbound) int {
+	if inbound == nil || inbound.User == nil {
+		return 0
 	}
-	return nil
+	d.mu.RLock()
+	uid := d.emailToUID[inbound.User.Email]
+	d.mu.RUnlock()
+	return uid
 }
 
-func (d *LimitDispatcher) Close() error {
-	if c, ok := d.inner.(interface{ Close() error }); ok {
-		return c.Close()
-	}
-	return nil
-}
-
-// ─── Limit management (called by Xray kernel) ──────────────────────────────
-
-func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits, _ map[string]int) {
-	d.updateAdmission(emailToUID, deviceLimits, nil)
-}
-
-func (d *LimitDispatcher) updateAdmission(emailToUID map[string]int, deviceLimits map[string]int, credentials map[string]string) {
+func (d *connectionDispatcher) setUserIDs(emailToUID map[string]int) {
 	d.mu.Lock()
 	d.emailToUID = emailToUID
-	d.deviceLimits = deviceLimits
-	d.credentials = credentials
 	d.mu.Unlock()
 }
 
-func (d *LimitDispatcher) ResetConns() {
-	d.mu.Lock()
-	d.limitedIPs = make(map[string]map[string]int)
-	d.mu.Unlock()
-
-	// Clear unlimited IPs
-	d.unlimitedIPs.Range(func(key, _ interface{}) bool {
-		d.unlimitedIPs.Delete(key)
-		return true
-	})
-
-	d.connCount.Store(0)
+func (d *connectionDispatcher) GetConnectionState() (map[int]map[string]bool, int) {
+	snapshot := d.socketIPs.Snapshot()
+	ips := make(map[int]map[string]bool, len(snapshot))
+	for uid, addresses := range snapshot {
+		ips[uid] = make(map[string]bool, len(addresses))
+		for _, address := range addresses {
+			ips[uid][address] = true
+		}
+	}
+	return ips, int(d.connCount.Load())
 }
 
-// GetConnectionState returns dispatcher-tracked alive IPs and connection count.
-// Traffic bytes are intentionally left to xray's built-in stats pipeline.
-func (d *LimitDispatcher) GetConnectionState() (aliveIPs map[int]map[string]bool, connCount int) {
-	aliveIPs = make(map[int]map[string]bool)
-	d.mu.RLock()
-	emailToUID := d.emailToUID
-
-	// Copy the limited-user IP maps while they are protected by the read lock.
-	for email, ipsMap := range d.limitedIPs {
-		uid := emailToUID[email]
-		if uid == 0 {
-			continue
-		}
-		ipSet := make(map[string]bool, len(ipsMap))
-		for ip := range ipsMap {
-			ipSet[ip] = true
-		}
-		if len(ipSet) > 0 {
-			aliveIPs[uid] = ipSet
-		}
-	}
-	d.mu.RUnlock()
-
-	// Collect IPs from unlimited users (lock-free).
-	d.unlimitedIPs.Range(func(key, value interface{}) bool {
-		email := key.(string)
-		uid := emailToUID[email]
-		if uid == 0 {
-			return true
-		}
-		ic := value.(*ipCounter)
-		if ips := ic.aliveIPs(); len(ips) > 0 {
-			// Merge with limited IPs if any
-			if existing, ok := aliveIPs[uid]; ok {
-				for ip := range ips {
-					existing[ip] = true
-				}
-			} else {
-				aliveIPs[uid] = ips
-			}
-		}
-		return true
-	})
-
-	connCount = int(d.connCount.Load())
-	return
-}
-
-// ─── Internal helpers ───────────────────────────────────────────────────────
-
-// checkDeviceLimit enforces per-user device limits.
-// Fast path: unlimited users use lock-free sync.Map.
-// Slow path: limited users use RWMutex with deterministic IP ordering.
-func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) bool {
-	d.mu.RLock()
-	limit, hasLimit := d.deviceLimits[email]
-	d.mu.RUnlock()
-
-	// Fast path: no device limit — use lock-free sync.Map.
-	if !hasLimit || limit <= 0 {
-		if isTCP {
-			v, _ := d.unlimitedIPs.LoadOrStore(email, &ipCounter{})
-			ic := v.(*ipCounter)
-
-			// Increment IP refcount atomically.
-			rv, _ := ic.ips.LoadOrStore(sourceIP, &atomic.Int64{})
-			rv.(*atomic.Int64).Add(1)
-		}
-		return false
-	}
-
-	// Slow path: user has device limit — need deterministic ordering.
-	d.mu.RLock()
-	ips := d.limitedIPs[email]
-	if ips != nil && ips[sourceIP] > 0 {
-		d.mu.RUnlock()
-		if isTCP {
-			d.mu.Lock()
-			d.limitedIPs[email][sourceIP]++
-			d.mu.Unlock()
-		}
-		return false
-	}
-
-	if ips != nil && len(ips) < limit {
-		d.mu.RUnlock()
-		if isTCP {
-			d.mu.Lock()
-			if d.limitedIPs[email] == nil {
-				d.limitedIPs[email] = make(map[string]int)
-			}
-			d.limitedIPs[email][sourceIP]++
-			d.mu.Unlock()
-		}
-		return false
-	}
-	d.mu.RUnlock()
-
-	// Over limit — need write lock for deterministic check.
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	// Re-check under write lock.
-	ips = d.limitedIPs[email]
-	if ips == nil {
-		ips = make(map[string]int)
-		d.limitedIPs[email] = ips
-	}
-
-	if ips[sourceIP] > 0 {
-		if isTCP {
-			ips[sourceIP]++
-		}
-		return false
-	}
-
-	if len(ips) < limit {
-		if isTCP {
-			ips[sourceIP]++
-		}
-		return false
-	}
-
-	// Over limit — deterministic: allow lowest IPs lexicographically.
-	ipList := make([]string, 0, len(ips)+1)
-	for ip := range ips {
-		ipList = append(ipList, ip)
-	}
-	ipList = append(ipList, sourceIP)
-	sort.Strings(ipList)
-
-	for i := 0; i < limit && i < len(ipList); i++ {
-		if ipList[i] == sourceIP {
-			if isTCP {
-				ips[sourceIP]++
-			}
-			return false
-		}
-	}
-	return true
-}
-
-// delConn decrements the IP refcount when a connection closes.
-func (d *LimitDispatcher) delConn(email, sourceIP string) {
-	// Check if this is an unlimited user first (lock-free).
-	if v, ok := d.unlimitedIPs.Load(email); ok {
-		ic := v.(*ipCounter)
-		if rv, ok := ic.ips.Load(sourceIP); ok {
-			counter := rv.(*atomic.Int64)
-			if counter.Add(-1) <= 0 {
-				ic.ips.Delete(sourceIP)
-			}
-		}
-		return
-	}
-
-	// Limited user — use write lock.
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if ips, ok := d.limitedIPs[email]; ok {
-		ips[sourceIP]--
-		if ips[sourceIP] <= 0 {
-			delete(ips, sourceIP)
-		}
-		if len(ips) == 0 {
-			delete(d.limitedIPs, email)
-		}
-	}
-}
+func (d *connectionDispatcher) Type() interface{} { return d.inner.Type() }
+func (d *connectionDispatcher) Start() error      { return d.inner.Start() }
+func (d *connectionDispatcher) Close() error      { return d.inner.Close() }
 
 type closeTrackingWriter struct {
 	buf.Writer

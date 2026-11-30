@@ -102,6 +102,9 @@ func (p *MachinePanelControlPlane) Poll(ctx context.Context) (Snapshot, error) {
 	}
 	users, err := p.client.GetUsers()
 	if err != nil {
+		if configSnapshot != nil {
+			p.client.ResetConfigETag()
+		}
 		return Snapshot{}, fmt.Errorf("machine poll users: %w", err)
 	}
 	select {

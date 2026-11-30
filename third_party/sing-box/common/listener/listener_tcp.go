@@ -121,9 +121,6 @@ func (l *Listener) handleTCP(conn net.Conn) {
 	metadata.Source = M.SocksaddrFromNet(conn.RemoteAddr()).Unwrap()
 	metadata.OriginDestination = M.SocksaddrFromNet(conn.LocalAddr()).Unwrap()
 	ctx := log.ContextWithNewID(l.ctx)
-	if admission, ok := conn.(ProxyDeviceAdmission); ok {
-		ctx = context.WithValue(ctx, proxyDeviceAdmissionKey{}, admission)
-	}
 	if claimed.IsValid() {
 		ctx = context.WithValue(ctx, optionalProxySourceKey{}, claimed)
 	}

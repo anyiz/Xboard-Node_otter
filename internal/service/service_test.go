@@ -9,7 +9,6 @@ import (
 	"github.com/cedar2025/xboard-node/internal/cert"
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/controlplane"
-	"github.com/cedar2025/xboard-node/internal/devicelease"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/limiter"
 	"github.com/cedar2025/xboard-node/internal/model"
@@ -34,8 +33,7 @@ type fakeKernel struct {
 	onAddUsers    func([]model.UserSpec)
 	onRemoveUsers func([]model.UserSpec)
 
-	speedLimitFunc  func(string) *rate.Limiter
-	deviceLimitFunc func(string) (int, bool)
+	speedLimitFunc func(string) *rate.Limiter
 }
 
 func (f *fakeKernel) Name() string                      { return "fake" }
@@ -96,9 +94,6 @@ func (f *fakeKernel) CloseUserConnections(ctx context.Context, uuid string) erro
 	return nil
 }
 func (f *fakeKernel) SetSpeedLimitFunc(fn func(uuid string) *rate.Limiter) { f.speedLimitFunc = fn }
-func (f *fakeKernel) SetDeviceLimitFunc(fn func(uuid string) (int, bool))  { f.deviceLimitFunc = fn }
-func (f *fakeKernel) UpdateGlobalDevices(users map[int][]string)           { _ = users }
-func (f *fakeKernel) ClearGlobalDevices()                                  {}
 
 func newTestService(k *fakeKernel) *Service {
 	sharedLimiter := limiter.New()
@@ -109,7 +104,6 @@ func newTestService(k *fakeKernel) *Service {
 		cert:         cert.NewManager(config.CertConfig{}),
 	}
 	k.SetSpeedLimitFunc(s.speedTracker.GetLimiter)
-	k.SetDeviceLimitFunc(s.limiter.GetDeviceLimitByUUID)
 	return s
 }
 
@@ -351,6 +345,7 @@ func TestOptionalRevisionRequiresRunningSupportedTCP(t *testing.T) {
 	s.tracker = tracker.New()
 	s.cfg = &config.Config{Kernel: config.KernelConfig{Type: "singbox", DevicePolicyMode: "optional", DevicePolicyRevision: "optional-1"}}
 	s.source = controlplane.NewLocalControlPlane(s.cfg)
+	s.SetDevicePolicyRevision(s.cfg.Kernel.DevicePolicyRevision)
 	spec := &model.NodeSpec{Protocol: "vless", Network: "tcp"}
 
 	assertRevision := func(want bool) {
@@ -393,12 +388,14 @@ func (p *nodeStatusPush) SendNodeStatus(metrics map[string]interface{}) { p.metr
 func TestMachineWSSendsOptionalSourcesSeparatelyFromDevices(t *testing.T) {
 	k := &fakeKernel{running: true}
 	s := newTestService(k)
-	s.kernel = &optionalReportingKernel{fakeKernel: k, sources: map[int][]string{14: {"198.51.100.5"}}}
+	reporter := &optionalReportingKernel{fakeKernel: k, sources: map[int][]string{14: {"198.51.100.5"}}}
+	s.kernel = reporter
 	s.tracker = tracker.New()
 	s.cfg = &config.Config{Kernel: config.KernelConfig{Type: "singbox", DevicePolicyMode: "optional", DevicePolicyRevision: "v4-revision"}}
 	plane := controlplane.NewLocalControlPlane(s.cfg)
 	s.source, s.sink = plane, plane
 	s.appliedState.Config = &model.NodeSpec{Protocol: "vless", Network: "tcp"}
+	s.SetDevicePolicyRevision(s.cfg.Kernel.DevicePolicyRevision)
 	push := &nodeStatusPush{}
 	s.wsClient = push
 
@@ -413,69 +410,14 @@ func TestMachineWSSendsOptionalSourcesSeparatelyFromDevices(t *testing.T) {
 	if len(s.tracker.FlushAliveIPs()) != 0 {
 		t.Fatal("optional claim was added to the device snapshot")
 	}
-}
-
-type proxyDeviceReportingKernel struct {
-	*fakeKernel
-	devices map[int][]string
-}
-
-func (k *proxyDeviceReportingKernel) ProxyDeviceIPs() map[int][]string { return k.devices }
-
-type deviceSnapshotSink struct {
-	*controlplane.LocalControlPlane
-	lastReport controlplane.ReportPayload
-	wsDevices  map[int][]string
-}
-
-func (s *deviceSnapshotSink) SupportsReporting() bool { return true }
-func (s *deviceSnapshotSink) Report(report controlplane.ReportPayload) error {
-	s.lastReport = report
-	return nil
-}
-func (s *deviceSnapshotSink) ReportDevices(_ controlplane.PushClient, devices map[int][]string) {
-	s.wsDevices = devices
-}
-
-func TestProxyDeviceLimitReportsAdmittedIPsAndEmptySnapshots(t *testing.T) {
-	k := &proxyDeviceReportingKernel{fakeKernel: &fakeKernel{running: true}, devices: map[int][]string{14: {"198.51.100.5"}}}
-	s := newTestService(k.fakeKernel)
-	s.kernel = k
-	s.tracker = tracker.New()
-	s.cfg = &config.Config{Kernel: config.KernelConfig{Type: "xray", DevicePolicyMode: "proxy_limit",
-		DevicePolicyRevision: "v5-revision", ProxyDeviceLeaseManager: devicelease.New(nil)}}
-	plane := controlplane.NewLocalControlPlane(s.cfg)
-	sink := &deviceSnapshotSink{LocalControlPlane: plane}
-	s.source, s.sink = plane, sink
-	push := &nodeStatusPush{}
-	s.wsClient = push
-	s.appliedState.Config = &model.NodeSpec{Protocol: "vless", Network: "tcp"}
-	s.tracker.Process(map[int][2]int64{14: {10, 20}}, map[int]map[string]bool{14: {"192.0.2.1": true}}, 2)
-
-	s.pushReportSync()
+	push.metrics = nil
+	s.handleWSStatus(context.Background(), controlplane.StatusChange{Connected: true})
+	if len(push.metrics["optional_proxy_sources"].(map[int][]string)[14]) != 1 {
+		t.Fatal("reconnect did not send the unchanged full source snapshot")
+	}
+	reporter.sources = nil
 	s.sendDeviceBatch()
-	report := sink.lastReport
-	if len(report.Alive[14]) != 1 || report.Alive[14][0] != "198.51.100.5" || report.Online[14] != 1 || report.Traffic[14] != [2]int64{10, 20} {
-		t.Fatalf("wrong REST device and traffic snapshot: %+v", report)
-	}
-	if len(sink.wsDevices[14]) != 1 || sink.wsDevices[14][0] != "198.51.100.5" ||
-		push.metrics["proxy_device_limit_active"] != true || push.metrics["device_policy_revision"] != "v5-revision" {
-		t.Fatalf("wrong WS device and policy status: %v, %+v", sink.wsDevices, push.metrics)
-	}
-	k.devices = nil
-	s.pushReportSync()
-	s.sendDeviceBatch()
-	report = sink.lastReport
-	if report.Alive == nil || len(report.Alive) != 0 || report.Online == nil || len(report.Online) != 0 ||
-		sink.wsDevices == nil || len(sink.wsDevices) != 0 {
-		t.Fatalf("empty v5 snapshot did not clear devices: %+v, %v", report, sink.wsDevices)
-	}
-	s.appliedState.Config = &model.NodeSpec{Protocol: "hysteria", Network: "udp"}
-	metrics := s.buildMetrics(monitor.Status{})
-	if _, ok := metrics["device_policy_revision"]; ok || metrics["proxy_device_limit_active"] != false {
-		t.Fatalf("unsupported UDP listener acknowledged proxy_limit: %+v", metrics)
-	}
-	if alive, _ := s.deviceSnapshot(); len(alive[14]) != 1 || alive[14][0] != "192.0.2.1" {
-		t.Fatalf("unsupported transport lost its existing device snapshot: %v", alive)
+	if empty, ok := push.metrics["optional_proxy_sources"].(map[int][]string); !ok || empty == nil || len(empty) != 0 {
+		t.Fatalf("WS did not send an explicit empty source object: %+v", push.metrics)
 	}
 }

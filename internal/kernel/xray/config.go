@@ -70,11 +70,6 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 
 	inbound := buildInbound(nc, users, tc)
 	if inbound != nil {
-		if kcfg.StrictDeviceLeases {
-			if settings, ok := inbound["settings"].(M); ok {
-				settings["network"] = "tcp"
-			}
-		}
 		if kernel.UsesOptionalProxy(kcfg, nc) {
 			// The optional reader keeps both socket addresses unchanged.
 			if stream, ok := inbound["streamSettings"].(M); ok {

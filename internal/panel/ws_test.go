@@ -150,70 +150,80 @@ func TestWSClient_ConnectAndReceiveDataEvents(t *testing.T) {
 	}
 }
 
-func TestWSClient_ReconnectOnDisconnect(t *testing.T) {
-	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-
-	var mu sync.Mutex
-	connectCount := 0
-
+func TestWSClient_ImmediatelyReportsFullSnapshotOnReconnect(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	received := make(chan wsMessage, 2)
+	attempts := make(chan struct{}, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case attempts <- struct{}{}:
+		default:
+			http.Error(w, "finished", http.StatusServiceUnavailable)
+			return
+		}
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
+			t.Error(err)
 			return
 		}
-
-		mu.Lock()
-		connectCount++
-		count := connectCount
-		mu.Unlock()
-
-		// Send auth.success
-		conn.WriteJSON(wsMessage{Event: "auth.success"})
-
-		// Close immediately on first connection to trigger reconnect
-		if count == 1 {
-			conn.Close()
+		defer conn.Close()
+		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if err := conn.WriteJSON(wsMessage{Event: "auth.success"}); err != nil {
+			t.Error(err)
 			return
 		}
-
-		// Keep second connection alive
-		for {
-			var msg wsMessage
-			if err := conn.ReadJSON(&msg); err != nil {
-				return
-			}
+		var msg wsMessage
+		if err := conn.ReadJSON(&msg); err != nil {
+			t.Error(err)
+			return
+		}
+		select {
+		case received <- msg:
+		default:
 		}
 	}))
 	defer server.Close()
 
-	host := strings.TrimPrefix(server.URL, "http://")
-	ws := NewWSClient("ws://"+host, "reconnect-token", 1, WSClientConfig{}, func(WSEvent) {}, nil, func() map[string]interface{} { return nil })
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	var client *WSClient
+	connects := 0
+	client = NewWSClient("ws://"+strings.TrimPrefix(server.URL, "http://"), "test-token", 1, WSClientConfig{
+		StatusInterval: time.Hour, BackoffInitial: 10 * time.Millisecond, BackoffMax: 20 * time.Millisecond,
+	}, nil, func(status WSStatusChange) {
+		if !status.Connected {
+			return
+		}
+		connects++
+		if connects > 2 {
+			return
+		}
+		sources := map[int][]string{}
+		if connects == 1 {
+			sources[14] = []string{"198.51.100.5"}
+		}
+		client.SendNodeStatus(0, map[string]interface{}{"optional_proxy_sources": sources})
+	}, nil)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	go client.Run(ctx)
 
-	go ws.Run(ctx)
-
-	// Wait for reconnection
-	deadline := time.After(4 * time.Second)
-	for {
-		mu.Lock()
-		n := connectCount
-		mu.Unlock()
-		if n >= 2 {
-			break
-		}
+	for _, expected := range []string{"198.51.100.5", ""} {
 		select {
-		case <-deadline:
-			mu.Lock()
-			t.Fatalf("expected at least 2 connections, got %d", connectCount)
-			mu.Unlock()
-		case <-time.After(100 * time.Millisecond):
+		case msg := <-received:
+			var status struct {
+				Sources map[string][]string `json:"optional_proxy_sources"`
+			}
+			if err := json.Unmarshal(msg.Data, &status); err != nil || msg.Event != "node.status" || status.Sources == nil {
+				t.Fatalf("unexpected reconnect snapshot: %+v, %v", msg, err)
+			}
+			if expected == "" && len(status.Sources) == 0 {
+				continue
+			}
+			if addresses := status.Sources["14"]; len(addresses) != 1 || addresses[0] != expected {
+				t.Fatalf("unexpected sources after reconnect: %v", status.Sources)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("connection never sent its immediate source snapshot")
 		}
-	}
-
-	if !ws.IsConnected() {
-		t.Error("expected IsConnected() = true after reconnect")
 	}
 }
 
@@ -291,11 +301,12 @@ func TestWSClient_UserDeltaEvent(t *testing.T) {
 }
 
 func TestMachineNodeStatusCarriesOptionalSourceClaims(t *testing.T) {
-	client := &WSClient{writeCh: make(chan wsMessage, 1)}
-	client.connected.Store(true)
+	client := &WSClient{}
+	queue := make(chan wsMessage, 1)
+	client.writeCh.Store(&queue)
 	client.SendNodeStatus(16, map[string]interface{}{"optional_proxy_sources": map[int][]string{14: {"198.51.100.5"}}})
 	select {
-	case msg := <-client.writeCh:
+	case msg := <-queue:
 		var data struct {
 			NodeID          int                 `json:"node_id"`
 			OptionalSources map[string][]string `json:"optional_proxy_sources"`

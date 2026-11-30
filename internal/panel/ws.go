@@ -109,8 +109,8 @@ type WSClient struct {
 	connected atomic.Bool
 
 	// writeCh allows sending messages from outside the connect loop.
-	// It is set in connect() and cleared on disconnect.
-	writeCh chan wsMessage
+	// Each connection has its own queue. Senders never race with reconnection.
+	writeCh atomic.Pointer[chan wsMessage]
 }
 
 // NewWSClient creates a new WebSocket client.
@@ -141,7 +141,7 @@ func NewWSClient(wsURL string, token string, nodeID int, cfg WSClientConfig, onE
 	}
 }
 
-func (w *WSClient) IsConnected() bool { return w.connected.Load() }
+func (w *WSClient) IsConnected() bool { return w.writeCh.Load() != nil }
 
 func (w *WSClient) notifyStatus(connected bool) {
 	if w.onStatus != nil {
@@ -240,26 +240,20 @@ func (w *WSClient) connect(ctx context.Context) error {
 		return fmt.Errorf("auth failed: %s", errData.Message)
 	}
 
+	writeCh := make(chan wsMessage, 16)
+	w.writeCh.Store(&writeCh)
+	defer w.writeCh.Store(nil)
+	w.connected.Store(true)
+	w.notifyStatus(true)
 	if firstMsg.Event != "auth.success" {
-		// It might be a data event already (server pushed sync before auth.success)
-		// Process it and continue
-		w.connected.Store(true)
-		w.notifyStatus(true)
+		// The server may send a sync event before auth.success.
 		w.handleMessage(firstMsg)
-	} else {
-		w.connected.Store(true)
-		w.notifyStatus(true)
 	}
 
 	// Ping interval: send pong responses to server pings.
 	// We also use this timer to trigger periodic status pushes.
 	reportTicker := time.NewTicker(w.cfg.StatusInterval)
 	defer reportTicker.Stop()
-
-	// writeCh decouples data collection from network I/O.
-	writeCh := make(chan wsMessage, 16)
-	w.writeCh = writeCh
-	defer func() { w.writeCh = nil }()
 
 	errCh := make(chan error, 1)
 	done := make(chan struct{})
@@ -450,7 +444,8 @@ func (w *WSClient) SendDeviceReport(devices map[int][]string) {
 // SendDeviceReportForNode sends a device report tagged with a specific node_id.
 // nodeID == 0 omits the field (legacy single-node mode).
 func (w *WSClient) SendDeviceReportForNode(nodeID int, devices map[int][]string) {
-	if !w.connected.Load() {
+	queue := w.writeCh.Load()
+	if queue == nil {
 		return
 	}
 
@@ -472,15 +467,16 @@ func (w *WSClient) SendDeviceReportForNode(nodeID int, devices map[int][]string)
 	}
 
 	select {
-	case w.writeCh <- msg:
+	case *queue <- msg:
 	default:
 		nlog.Core().Warn("ws write channel full, skipping device report")
 	}
 }
 
-// SendNodeStatus sends a node.status event with the given node_id (machine mode).
+// SendNodeStatus sends a status snapshot. A positive nodeID tags a machine-mode report.
 func (w *WSClient) SendNodeStatus(nodeID int, stats map[string]interface{}) {
-	if !w.connected.Load() || stats == nil {
+	queue := w.writeCh.Load()
+	if queue == nil || stats == nil {
 		return
 	}
 	if nodeID > 0 {
@@ -493,7 +489,7 @@ func (w *WSClient) SendNodeStatus(nodeID int, stats map[string]interface{}) {
 		Timestamp: time.Now().Unix(),
 	}
 	select {
-	case w.writeCh <- msg:
+	case *queue <- msg:
 	default:
 		nlog.Core().Warn("ws write channel full, skipping node status")
 	}
@@ -501,7 +497,8 @@ func (w *WSClient) SendNodeStatus(nodeID int, stats map[string]interface{}) {
 
 // SendRaw sends a raw message to the panel via WebSocket.
 func (w *WSClient) SendRaw(event string, data json.RawMessage) {
-	if !w.connected.Load() {
+	queue := w.writeCh.Load()
+	if queue == nil {
 		return
 	}
 
@@ -512,7 +509,7 @@ func (w *WSClient) SendRaw(event string, data json.RawMessage) {
 	}
 
 	select {
-	case w.writeCh <- msg:
+	case *queue <- msg:
 	default:
 		nlog.Core().Warn("ws write channel full, skipping raw message", "event", event)
 	}

@@ -12,16 +12,6 @@ import (
 
 type optionalProxyKey struct{}
 type optionalProxySourceKey struct{}
-type proxyDeviceAdmissionKey struct{}
-
-type ProxyDeviceAdmission interface {
-	AuthorizeProxyDevice(context.Context, int, string) error
-}
-
-func ProxyDeviceAdmissionFromContext(ctx context.Context) ProxyDeviceAdmission {
-	admission, _ := ctx.Value(proxyDeviceAdmissionKey{}).(ProxyDeviceAdmission)
-	return admission
-}
 
 func OptionalProxySource(ctx context.Context) netip.Addr {
 	source, _ := ctx.Value(optionalProxySourceKey{}).(netip.Addr)

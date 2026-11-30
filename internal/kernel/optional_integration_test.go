@@ -3,21 +3,16 @@ package kernel_test
 import (
 	"context"
 	"encoding/binary"
-	"encoding/json"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strconv"
-	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/config"
-	"github.com/cedar2025/xboard-node/internal/devicelease"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/kernel/singbox"
 	"github.com/cedar2025/xboard-node/internal/kernel/xray"
@@ -30,188 +25,6 @@ import (
 	xnet "github.com/xtls/xray-core/common/net"
 	xprotocol "github.com/xtls/xray-core/common/protocol"
 )
-
-func TestProxyDeviceLimitAcrossKernels(t *testing.T) {
-	target := testTCPEcho(t)
-	ticket := uuid.New()
-	type leaseKey struct {
-		credential string
-		ip         string
-	}
-	var mu sync.Mutex
-	active := map[string]leaseKey{}
-	var acquires int
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var batch struct{ Items []devicelease.Item }
-		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil || len(batch.Items) != 1 {
-			t.Errorf("bad lease request: %v, %+v", err, batch.Items)
-			http.Error(w, "bad request", http.StatusBadRequest)
-			return
-		}
-		item := batch.Items[0]
-		query := r.URL.Query()
-		nodeID, machineID := query.Get("node_id"), query.Get("machine_id")
-		if r.Header.Get("X-Device-Policy") != "v5" || r.Header.Get("X-Device-Leases") != "v1" ||
-			r.Method != http.MethodPost || query.Get("token") != "lease-token" ||
-			!((nodeID == "41" && machineID == "7") || (nodeID == "42" && machineID == "")) ||
-			item.UUID != ticket.String() || item.CredentialID != 14 || item.InstanceID == "" || item.LeaseID == "" {
-			t.Errorf("wrong v5 API request: path=%s query=%v headers=%v item=%+v", r.URL.Path, query, r.Header, item)
-			http.Error(w, "unexpected lease identity", http.StatusBadRequest)
-			return
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		result := devicelease.Result{Allowed: true, TTL: 60}
-		switch strings.TrimPrefix(r.URL.Path, "/api/v2/server/device-leases/") {
-		case "acquire":
-			acquires++
-			key := leaseKey{item.UUID, item.IP}
-			for _, occupied := range active {
-				if occupied.credential == key.credential && occupied.ip != key.ip {
-					result = devicelease.Result{Reason: "limit_reached"}
-					break
-				}
-			}
-			if result.Allowed {
-				active[item.LeaseID] = key
-			}
-		case "renew":
-			_, result.Allowed = active[item.LeaseID]
-		case "release":
-			delete(active, item.LeaseID)
-		default:
-			t.Errorf("unexpected lease operation: %s", r.URL.Path)
-			http.NotFound(w, r)
-			return
-		}
-		json.NewEncoder(w).Encode(map[string]any{"results": []devicelease.Result{result}})
-	}))
-	t.Cleanup(server.Close)
-
-	ports := make([]int, 2)
-	kernels := make([]kernel.Kernel, 2)
-	for i, kind := range []string{"singbox", "xray"} {
-		port := freePort(t)
-		spec := &model.NodeSpec{Protocol: "vless", Network: "tcp", ListenIP: "0.0.0.0", ServerPort: port}
-		client := &devicelease.Client{URL: server.URL, Token: "lease-token", NodeID: 41 + i, ProxyDeviceLimit: true}
-		cfg := config.KernelConfig{Type: kind, LogLevel: "error", ConfigDir: t.TempDir()}
-		if kind == "singbox" {
-			client.MachineID = 7
-			cfg.DevicePolicyMode = "proxy_limit"
-			cfg.IgnoreNodeOptionalProxySource = true
-			cfg.CustomRoute = []map[string]any{
-				{"source_ip_cidr": []string{"198.51.100.0/24", "2001:db8::/32"}, "outbound": "block"},
-				{"ip_cidr": []string{"127.0.0.1/32"}, "outbound": "direct"},
-			}
-		} else {
-			spec.ProxyDeviceLimit = true
-			cfg.CustomRoute = []map[string]any{
-				{"type": "field", "sourceIP": []string{"198.51.100.0/24", "2001:db8::/32"}, "outboundTag": "block"},
-				{"type": "field", "ip": []string{"127.0.0.1/32"}, "outboundTag": "direct"},
-			}
-		}
-		cfg.ProxyDeviceLeaseManager = devicelease.New(client)
-		t.Cleanup(cfg.ProxyDeviceLeaseManager.Close)
-		if kind == "singbox" {
-			kernels[i] = singbox.New(cfg)
-		} else {
-			kernels[i] = xray.New(cfg)
-		}
-		ports[i] = port
-		// The panel sends zero here. The simulated authority still enforces N=1.
-		if err := kernels[i].Start(spec, []model.UserSpec{{ID: 14, UUID: ticket.String()}}, kernel.TLSCert{}); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(kernels[i].Stop)
-	}
-	open := func(node int, ip string) net.Conn {
-		t.Helper()
-		conn, err := openVLESS(t, ports[node], ticket, ip, target, 2)
-		if err != nil {
-			t.Fatalf("node %d, source %s: %v", node+1, ip, err)
-		}
-		t.Cleanup(func() { conn.Close() })
-		return conn
-	}
-	checkCalls := func(wantAcquires, wantActive int) {
-		t.Helper()
-		mu.Lock()
-		defer mu.Unlock()
-		if acquires != wantAcquires || len(active) != wantActive {
-			t.Fatalf("acquired %d, active leases %v, want %d and %d", acquires, active, wantAcquires, wantActive)
-		}
-	}
-	waitActive := func(wantActive int) {
-		t.Helper()
-		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-			mu.Lock()
-			count := len(active)
-			mu.Unlock()
-			if count == wantActive {
-				return
-			}
-		}
-		t.Fatalf("did not reach %d active leases", wantActive)
-	}
-
-	first := open(0, "198.51.100.14")
-	repeated := open(0, "198.51.100.14")
-	sameAtOtherNode := open(1, "198.51.100.14")
-	muxConn, err := openVLESSMux(t, ports[1], ticket, "198.51.100.14", target)
-	if err != nil {
-		t.Fatalf("already admitted source could not open two Xray mux streams: %v", err)
-	}
-	t.Cleanup(func() { muxConn.Close() })
-	checkCalls(2, 2)
-	if conn, err := openVLESSMux(t, ports[1], ticket, "2001:db8::14", target); err == nil {
-		conn.Close()
-		t.Fatal("a different IP was admitted at N=1")
-	}
-	checkCalls(3, 2)
-	var noSource []net.Conn
-	for i := range ports {
-		for _, prefix := range [][]byte{nil, proxyV2NoSource(0x20, 0xff), proxyV2NoSource(0x21, 0x00)} {
-			conn, err := openVLESSWithPrefix(t, ports[i], ticket, target, prefix)
-			if err != nil {
-				t.Fatalf("node %d rejected a valid credential without a source: %v", i+1, err)
-			}
-			t.Cleanup(func() { conn.Close() })
-			noSource = append(noSource, conn)
-		}
-		for _, ip := range []string{"0.0.0.0", "::"} {
-			noSource = append(noSource, open(i, ip))
-		}
-		if conn, err := openVLESS(t, ports[i], uuid.New(), "198.51.100.99", target, 2); err == nil {
-			conn.Close()
-			t.Fatal("invalid credentials reached admission")
-		}
-		if got := kernels[i].(kernel.ProxyDeviceReporter).ProxyDeviceIPs()[14]; !slices.Equal(got, []string{"198.51.100.14"}) {
-			t.Fatalf("node %d device IPs: %v", i+1, got)
-		}
-		traffic, _, count, err := kernels[i].GetUserTraffic(context.Background())
-		if err != nil || traffic[14][0]+traffic[14][1] == 0 || count < 6 {
-			t.Fatalf("node %d lost connection or traffic accounting: %v, count=%d, %v", i+1, traffic, count, err)
-		}
-	}
-	checkCalls(3, 2)
-	first.Close()
-	checkCalls(3, 2)
-	repeated.Close()
-	waitActive(1)
-	sameAtOtherNode.Close()
-	muxConn.Close()
-	waitActive(0)
-	for i, k := range kernels {
-		if got := k.(kernel.ProxyDeviceReporter).ProxyDeviceIPs(); len(got) != 0 {
-			t.Fatalf("node %d retained devices with only no-source connections: %v", i+1, got)
-		}
-	}
-	open(1, "2001:db8::14")
-	checkCalls(4, 1)
-	for _, conn := range noSource {
-		conn.Close()
-	}
-}
 
 func openVLESSMux(t *testing.T, port int, ticket uuid.UUID, source string, target int) (net.Conn, error) {
 	t.Helper()
@@ -282,7 +95,7 @@ func TestOptionalProxyRealKernels(t *testing.T) {
 	for _, kind := range []string{"singbox", "xray"} {
 		t.Run(kind, func(t *testing.T) {
 			id, publicID := uuid.New(), uuid.New()
-			users := []model.UserSpec{{ID: 1, UUID: id.String(), DeviceLimit: 1}, {ID: 2, UUID: publicID.String()}}
+			users := []model.UserSpec{{ID: 1, UUID: id.String(), DeviceLimit: 1}, {ID: 2, UUID: publicID.String(), DeviceLimit: 1}}
 			cfg := config.KernelConfig{Type: kind, LogLevel: "error", ConfigDir: t.TempDir()}
 			var k kernel.Kernel
 			if kind == "singbox" {
@@ -300,7 +113,6 @@ func TestOptionalProxyRealKernels(t *testing.T) {
 				}
 				k = xray.New(cfg)
 			}
-			k.SetDeviceLimitFunc(func(string) (int, bool) { return 1, true })
 			port := freePort(t)
 			spec := &model.NodeSpec{
 				Protocol: "vless", ListenIP: "0.0.0.0", ServerPort: port, Network: "tcp",
@@ -318,6 +130,12 @@ func TestOptionalProxyRealKernels(t *testing.T) {
 				if err != nil {
 					t.Fatalf("ordinary public listener: %v", err)
 				}
+				t.Cleanup(func() { conn.Close() })
+				second, err := openVLESSWithPrefix(t, port, publicID, target, nil)
+				if err != nil {
+					t.Fatalf("legacy device limit rejected the same credential on another socket IP: %v", err)
+				}
+				second.Close()
 				conn.Close()
 			}
 			for _, test := range []struct {
@@ -387,6 +205,14 @@ func TestOptionalProxyRealKernels(t *testing.T) {
 				}
 				t.Cleanup(func() { conn.Close() })
 				claimedConnections = append(claimedConnections, conn)
+			}
+			if kind == "xray" {
+				muxConn, err := openVLESSMux(t, port, id, "198.51.100.43", target)
+				if err != nil {
+					t.Fatalf("optional PROXY with Xray mux: %v", err)
+				}
+				t.Cleanup(func() { muxConn.Close() })
+				claimedConnections = append(claimedConnections, muxConn)
 			}
 			if conn, err := openVLESS(t, port, uuid.New(), "203.0.113.99", target, 2); err == nil {
 				conn.Close()
@@ -590,9 +416,7 @@ func TestOptionalSourcePolicyPrecedence(t *testing.T) {
 		want bool
 	}{
 		{name: "single node flag", want: true},
-		{name: "strict mode wins", cfg: config.KernelConfig{DevicePolicyMode: "strict"}},
 		{name: "compatible mode wins", cfg: config.KernelConfig{DevicePolicyMode: "compatible"}},
-		{name: "legacy strict flag wins", cfg: config.KernelConfig{StrictDeviceLeases: true}},
 		{name: "machine discovery off wins", cfg: config.KernelConfig{DevicePolicyMode: "off", IgnoreNodeOptionalProxySource: true}},
 		{name: "machine discovery optional", cfg: config.KernelConfig{DevicePolicyMode: "optional", IgnoreNodeOptionalProxySource: true}, want: true},
 	} {
@@ -609,8 +433,6 @@ func TestOptionalSingleNodeToggleKeepsListener(t *testing.T) {
 	for _, kind := range []string{"singbox", "xray"} {
 		t.Run(kind, func(t *testing.T) {
 			cfg := config.KernelConfig{Type: kind, LogLevel: "error", ConfigDir: t.TempDir()}
-			cfg.ProxyDeviceLeaseManager = devicelease.New(&authority{ttl: 60})
-			t.Cleanup(cfg.ProxyDeviceLeaseManager.Close)
 			var k kernel.Kernel
 			if kind == "singbox" {
 				cfg.CustomRoute = []map[string]any{{"ip_cidr": []string{"127.0.0.1/32"}, "outbound": "direct"}}
@@ -640,20 +462,6 @@ func TestOptionalSingleNodeToggleKeepsListener(t *testing.T) {
 				t.Fatalf("active single-node flag did not report the claim: %v", got)
 			}
 			claimed.Close()
-			limited := updated
-			limited.ProxyDeviceLimit = true
-			if err := k.Reload(&limited, users, kernel.TLSCert{}); err != nil {
-				t.Fatal(err)
-			}
-			admitted, err := openVLESS(t, port, id, "203.0.113.78", target, 2)
-			if err != nil {
-				t.Fatalf("switch to proxy_device_limit: %v", err)
-			}
-			t.Cleanup(func() { admitted.Close() })
-			if got := k.(kernel.ProxyDeviceReporter).ProxyDeviceIPs()[1]; !slices.Equal(got, []string{"203.0.113.78"}) {
-				t.Fatalf("v5 single-node flag was not applied on the same port: %v", got)
-			}
-			admitted.Close()
 			if err := k.Reload(&initial, users, kernel.TLSCert{}); err != nil {
 				t.Fatal(err)
 			}
@@ -668,4 +476,68 @@ func TestOptionalSingleNodeToggleKeepsListener(t *testing.T) {
 			conn.Close()
 		})
 	}
+}
+
+func freePort(t *testing.T) int {
+	t.Helper()
+	l, e := net.Listen("tcp", "127.0.0.1:0")
+	if e != nil {
+		t.Fatal(e)
+	}
+	p := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+	return p
+}
+func openVLESS(t *testing.T, port int, uid uuid.UUID, source string, target int, proxy int) (net.Conn, error) {
+	t.Helper()
+	var prefix []byte
+	if proxy > 0 {
+		src := net.ParseIP(source)
+		dst := net.ParseIP("127.0.0.1")
+		if src.To4() == nil {
+			dst = net.IPv6loopback
+		}
+		h := pp.HeaderProxyFromAddrs(byte(proxy), &net.TCPAddr{IP: src, Port: 12345}, &net.TCPAddr{IP: dst, Port: port})
+		var err error
+		prefix, err = h.Format()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return openVLESSWithPrefix(t, port, uid, target, prefix)
+}
+
+func openVLESSWithPrefix(t *testing.T, port int, uid uuid.UUID, target int, prefix []byte) (net.Conn, error) {
+	t.Helper()
+	return openVLESSAt(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), uid, target, prefix)
+}
+
+func openVLESSAt(t *testing.T, addr string, uid uuid.UUID, target int, prefix []byte) (net.Conn, error) {
+	t.Helper()
+	c, e := net.DialTimeout("tcp", addr, time.Second)
+	if e != nil {
+		return nil, e
+	}
+	c.SetDeadline(time.Now().Add(2 * time.Second))
+	request := append(append([]byte(nil), prefix...), 0)
+	request = append(request, uid[:]...)
+	request = append(request, 0, 1)
+	request = binary.BigEndian.AppendUint16(request, uint16(target))
+	request = append(request, 1, 127, 0, 0, 1)
+	request = append(request, []byte("ping")...)
+	if _, e = c.Write(request); e != nil {
+		c.Close()
+		return nil, e
+	}
+	response := make([]byte, 6)
+	_, e = io.ReadFull(c, response)
+	if e != nil {
+		c.Close()
+		return nil, e
+	}
+	if string(response[2:]) != "ping" {
+		c.Close()
+		return nil, fmt.Errorf("unexpected response %x", response)
+	}
+	return c, nil
 }

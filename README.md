@@ -53,15 +53,15 @@ xbctl service restart
 
 Legacy single-panel config is fully compatible. Appending bindings auto-migrates to `instances` format. See `config.yml.example`.
 
-## Relayed TCP source telemetry and device limits
+## Relayed TCP source telemetry
 
-Nodes advertise `X-Device-Policy: v5`. Machine nodes use `device_policy.mode: proxy_limit` from discovery. Directly panel-managed nodes use `proxy_device_limit: true` from REST or `sync.config`; that flag also enables PROXY v2 detection. The existing `optional` policy and `optional_proxy_source` flag enable display-only telemetry. Explicit `strict` and `compatible` policies take precedence. Local configuration can still select `kernel.device_policy_mode: optional`.
+Nodes advertise `X-Device-Policy: v4`. Enable source telemetry through the machine discovery policy `optional`, the single-node configuration flag `optional_proxy_source: true`, or the local setting `kernel.device_policy_mode: optional`. Legacy lease settings (`strict`, `proxy_limit`, `strict_device_leases`, and `proxy_device_limit`) only enable optional source telemetry during rollout. The separate `compatible` trusted-relay policy remains available.
 
 Optional source detection uses the existing listener for native TCP VLESS, VMess, Trojan and Shadowsocks with either kernel. Sing-box also supports TCP AnyTLS, SOCKS and HTTP. Ordinary clients can continue connecting to the same address and port without sending a header. UDP and other transports keep their existing behavior.
 
-In `proxy_limit` mode, after protocol authentication the node starts one lease per TCP carrier for the admitted ticket and its declared IP. Multiple streams or carriers with the same ticket and IP share a device slot. The panel decides the limit across nodes, renews leases, and rejects new distinct IPs when the ticket is full. A lease denial or an unavailable authority rejects a connection with a source claim. Raw PROXY v2 on a public listener does not authenticate the relay or verify the declared address. The socket peer continues to drive ACLs and routing.
+The node authenticates connections with its last synchronized credentials and applies no device count limit. Panel availability and report delivery do not enter the connection path. In optional mode the socket peer continues to drive ACLs and routing. A PROXY v2 source on a public socket is a claim from the sender. The control plane can aggregate these claims across nodes and alert administrators.
 
-Headerless connections and complete LOCAL, UNSPEC or TCP headers with unspecified addresses follow the ordinary credential check. They can carry traffic without a lease or device IP. Invalid or truncated frames are rejected. A running v5 admission path reports `proxy_device_limit_active: true` and acknowledges a machine discovery revision. Its `alive`, device reports and `optional_proxy_sources` contain active admitted claims, including an empty snapshot after the last lease closes. Display-only mode uses claims only in `optional_proxy_sources` and retains its original socket-based device reporting. REST carries status fields under `metrics`. WebSocket carries them directly in `node.status` data, with `node_id` for machine nodes.
+Headerless connections and complete LOCAL, UNSPEC or TCP headers with unspecified addresses follow the ordinary credential check and produce no source claim. Invalid or truncated frames are rejected. REST sends the full authenticated source snapshot as `metrics.optional_proxy_sources`. WebSocket sends it in `node.status` data, with `node_id` for machine nodes. Reports continue for unchanged and empty snapshots. The legacy `alive` and `online` reports retain their socket-based behavior.
 
 ## Extensions
 

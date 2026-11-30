@@ -95,7 +95,7 @@ func TestTranslateWSEventRejectsUnsupportedProtocolForKernel(t *testing.T) {
 }
 
 func TestSingleNodeOptionalSourceConfigFromRESTAndWS(t *testing.T) {
-	server := newPanelTestServer(`{"protocol":"vless","network":"tcp","server_port":8388,"optional_proxy_source":true,"proxy_device_limit":true}`)
+	server := newPanelTestServer(`{"protocol":"vless","network":"tcp","server_port":8388,"proxy_device_limit":true}`)
 	defer server.Close()
 	kcfg := config.KernelConfig{Type: "singbox"}
 	cp := NewPanelControlPlane(config.PanelConfig{URL: server.URL, Token: "token", NodeID: 1}, config.WSConfig{}, kcfg)
@@ -103,15 +103,16 @@ func TestSingleNodeOptionalSourceConfigFromRESTAndWS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bootstrap.Config.OptionalProxySource || !bootstrap.Config.ProxyDeviceLimit {
+	if !bootstrap.Config.OptionalProxySource {
 		t.Fatal("REST node configuration lost a PROXY policy flag")
 	}
-	for _, enabled := range []bool{true, false} {
+	for _, input := range []struct{ optional, proxy, strict bool }{{true, false, false}, {false, true, false}, {false, false, true}, {}} {
+		enabled := input.optional || input.proxy || input.strict
 		event, err := TranslateWSEvent(panelapi.WSEvent{
 			Type:   panelapi.WSEventSyncConfig,
-			Config: &panelapi.NodeConfig{Protocol: "vless", Network: "tcp", ServerPort: 8388, OptionalProxySource: enabled, ProxyDeviceLimit: enabled},
+			Config: &panelapi.NodeConfig{Protocol: "vless", Network: "tcp", ServerPort: 8388, OptionalProxySource: input.optional, ProxyDeviceLimit: input.proxy, StrictDeviceLeases: input.strict},
 		}, kcfg)
-		if err != nil || event.Config == nil || event.Config.OptionalProxySource != enabled || event.Config.ProxyDeviceLimit != enabled {
+		if err != nil || event.Config == nil || event.Config.OptionalProxySource != enabled {
 			t.Fatalf("WS optional flag = %t, event %+v, error %v", enabled, event, err)
 		}
 	}

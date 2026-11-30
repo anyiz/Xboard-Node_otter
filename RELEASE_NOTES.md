@@ -1,9 +1,9 @@
-# Xboard-Node Otter v1.13-otter.6
+# Xboard-Node Otter v1.13-otter.7
 
-Adds panel-managed, per-credential device limits for native TCP connections relayed with PROXY v2. After authentication, the node leases the declared source IP through the panel. The same credential and IP share a device slot across nodes and streams. When the limit is full, a new IP is denied while existing connections continue.
+Authenticates connections locally with the node's last synchronized credentials. Established and new connections using those credentials keep working when the panel is slow or disconnected. The first startup still needs its initial configuration and credential snapshot.
 
-Clients keep using the existing address, port, and credentials. Connections without a source claim still authenticate and carry traffic, and they do not count toward the PROXY device limit. The socket peer remains the source for routing and ACLs. PROXY v2 on a public listener carries a source claim without authenticating the relay or verifying the address.
+Removes device lease requests and per-user device count admission checks. PROXY v2 source detection remains available on the original supported TCP listeners. The node reports complete authenticated source snapshots over HTTP and WebSocket, including unchanged and empty snapshots. The panel can deduplicate the sources across nodes and use them for alerts.
 
-The node advertises `X-Device-Policy: v5`. A matching panel can enable `proxy_limit` in machine discovery or set `proxy_device_limit: true` for a standalone panel-managed node. The running node reports `proxy_device_limit_active` and sends admitted source IPs in its device snapshot. Xray and sing-box support native TCP VLESS, VMess, Trojan, and Shadowsocks. Sing-box also supports TCP AnyTLS, SOCKS, and HTTP. Existing UDP, strict, and compatible behavior remains available.
+The node advertises `X-Device-Policy: v4` for optional source telemetry. Legacy `strict` and `proxy_limit` requests fall back to optional source telemetry. User authentication, routing, bandwidth limits, and traffic reporting remain available.
 
-Assets include Linux amd64 and arm64 builds of the node and `xbctl`, `install.sh`, and `SHA256SUMS`. Use `--version v1.13-otter.6` to pin an installation or upgrade.
+The release includes Linux amd64 and arm64 builds of the node and `xbctl`, `install.sh`, and `SHA256SUMS`. Pass `--version v1.13-otter.7` to the installer to pin the binaries to this release.

@@ -58,7 +58,7 @@ func (r *Router) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata 
 	}
 }
 
-func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) (routeErr error) {
+func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) error {
 	//nolint:staticcheck
 	if metadata.InboundDetour != "" {
 		if metadata.LastInbound == metadata.InboundDetour {
@@ -77,24 +77,6 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 		metadata.InboundDetour = ""
 		injectable.NewConnectionEx(ctx, conn, metadata, onClose)
 		return nil
-	}
-	var authorizedConn net.Conn
-	defer func() {
-		if routeErr != nil && authorizedConn != nil {
-			authorizedConn.Close()
-		}
-	}()
-	for _, tracker := range r.trackers {
-		if admission, ok := tracker.(interface {
-			AuthorizeConnection(context.Context, net.Conn, adapter.InboundContext) (net.Conn, error)
-		}); ok {
-			var err error
-			conn, err = admission.AuthorizeConnection(ctx, conn, metadata)
-			if err != nil {
-				return err
-			}
-			authorizedConn = conn
-		}
 	}
 	metadata.Network = N.NetworkTCP
 	switch metadata.Destination.Fqdn {
@@ -168,9 +150,6 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 	for _, buffer := range buffers {
 		conn = bufio.NewCachedConn(conn, buffer)
 	}
-	if guard, ok := authorizedConn.(interface{ Guard(net.Conn) net.Conn }); ok {
-		conn = guard.Guard(conn)
-	}
 	for _, tracker := range r.trackers {
 		conn = tracker.RoutedConnection(ctx, conn, metadata, selectedRule, selectedOutbound)
 	}
@@ -235,18 +214,6 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 		return nil
 	}
 	// TODO: move to UoT
-	for _, tracker := range r.trackers {
-		if admission, ok := tracker.(interface{ RejectPackets() bool }); ok && admission.RejectPackets() {
-			return E.New("strict leases: UDP disabled")
-		}
-		if admission, ok := tracker.(interface {
-			AuthorizeProxyDevice(context.Context, adapter.InboundContext) error
-		}); ok {
-			if err := admission.AuthorizeProxyDevice(ctx, metadata); err != nil {
-				return err
-			}
-		}
-	}
 	metadata.Network = N.NetworkUDP
 
 	// Currently we don't have deadline usages for UDP connections

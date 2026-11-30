@@ -87,9 +87,7 @@ func NodeSpecFromPanel(nc *panel.NodeConfig) *NodeSpec {
 	}
 
 	return &NodeSpec{
-		StrictDeviceLeases:  nc.StrictDeviceLeases,
-		OptionalProxySource: nc.OptionalProxySource,
-		ProxyDeviceLimit:    nc.ProxyDeviceLimit,
+		OptionalProxySource: nc.OptionalProxySource || nc.StrictDeviceLeases || nc.ProxyDeviceLimit,
 		Protocol:            nc.Protocol,
 		ListenIP:            nc.ListenIP,
 		ServerPort:          nc.ServerPort,
@@ -229,9 +227,7 @@ func (n *NodeSpec) ToPanel() *panel.NodeConfig {
 	}
 
 	return &panel.NodeConfig{
-		StrictDeviceLeases:  n.StrictDeviceLeases,
 		OptionalProxySource: n.OptionalProxySource,
-		ProxyDeviceLimit:    n.ProxyDeviceLimit,
 		Protocol:            n.Protocol,
 		ListenIP:            n.ListenIP,
 		ServerPort:          n.ServerPort,

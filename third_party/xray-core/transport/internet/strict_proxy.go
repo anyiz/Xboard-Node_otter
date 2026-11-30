@@ -13,26 +13,8 @@ import (
 
 type optionalProxyKey struct{}
 type optionalProxySourceKey struct{}
-type proxyDeviceAdmissionKey struct{}
-
 type OptionalProxyReader func(net.Conn) (net.Conn, netip.Addr, error)
-type OptionalProxyHandler func(net.Conn, netip.Addr, ProxyDeviceAdmission)
-
-type ProxyDeviceAdmission interface {
-	AuthorizeProxyDevice(context.Context, int, string) error
-}
-
-func ContextWithProxyDeviceAdmission(ctx context.Context, admission ProxyDeviceAdmission) context.Context {
-	if admission == nil {
-		return ctx
-	}
-	return context.WithValue(ctx, proxyDeviceAdmissionKey{}, admission)
-}
-
-func ProxyDeviceAdmissionFromContext(ctx context.Context) ProxyDeviceAdmission {
-	admission, _ := ctx.Value(proxyDeviceAdmissionKey{}).(ProxyDeviceAdmission)
-	return admission
-}
+type OptionalProxyHandler func(net.Conn, netip.Addr)
 
 type optionalProxy struct {
 	port   int

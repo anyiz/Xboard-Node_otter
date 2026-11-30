@@ -2,7 +2,6 @@ package kernel
 
 import (
 	"bufio"
-	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -13,7 +12,6 @@ import (
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/config"
-	"github.com/cedar2025/xboard-node/internal/devicelease"
 	"github.com/cedar2025/xboard-node/internal/model"
 	pp "github.com/pires/go-proxyproto"
 )
@@ -21,16 +19,11 @@ import (
 // UsesOptionalProxy selects client-first TCP inbounds that can report optional source claims.
 func UsesOptionalProxy(cfg config.KernelConfig, node *model.NodeSpec) bool {
 	return supportsProxySource(cfg, node) && (cfg.DevicePolicyMode == "optional" ||
-		(!cfg.IgnoreNodeOptionalProxySource && node.OptionalProxySource) || UsesProxyDeviceLimit(cfg, node))
-}
-
-func UsesProxyDeviceLimit(cfg config.KernelConfig, node *model.NodeSpec) bool {
-	return supportsProxySource(cfg, node) && (cfg.DevicePolicyMode == "proxy_limit" ||
-		(!cfg.IgnoreNodeOptionalProxySource && node.ProxyDeviceLimit))
+		(!cfg.IgnoreNodeOptionalProxySource && node.OptionalProxySource))
 }
 
 func supportsProxySource(cfg config.KernelConfig, node *model.NodeSpec) bool {
-	if node == nil || cfg.StrictDeviceLeases || node.StrictDeviceLeases || cfg.DevicePolicyMode == "strict" || cfg.DevicePolicyMode == "compatible" {
+	if node == nil || cfg.DevicePolicyMode == "compatible" {
 		return false
 	}
 	if node.Network != "" && node.Network != "tcp" {
@@ -48,16 +41,7 @@ func supportsProxySource(cfg config.KernelConfig, node *model.NodeSpec) bool {
 
 type ProxySourceReader func(net.Conn) (net.Conn, netip.Addr, error)
 
-func ProxySourceReaderFor(cfg config.KernelConfig, node *model.NodeSpec, devices *ProxySourceReports) ProxySourceReader {
-	if UsesProxyDeviceLimit(cfg, node) {
-		return func(conn net.Conn) (net.Conn, netip.Addr, error) {
-			wrapped, source, err := readOptionalProxy(conn)
-			if err != nil {
-				return nil, netip.Addr{}, err
-			}
-			return &proxyDeviceConn{optionalProxyConn: wrapped, source: source, manager: cfg.ProxyDeviceLeaseManager, devices: devices}, source, nil
-		}
-	}
+func ProxySourceReaderFor(cfg config.KernelConfig, node *model.NodeSpec) ProxySourceReader {
 	if UsesOptionalProxy(cfg, node) {
 		return ReadOptionalProxy
 	}
@@ -90,77 +74,6 @@ func readOptionalProxy(conn net.Conn) (*optionalProxyConn, netip.Addr, error) {
 		claimed, _ = netip.AddrFromSlice(source.IP)
 	}
 	return &optionalProxyConn{Conn: conn, reader: reader}, claimed.Unmap(), nil
-}
-
-// proxyDeviceConn holds one lease per authenticated TCP carrier, including all multiplexed streams.
-type proxyDeviceConn struct {
-	*optionalProxyConn
-	source  netip.Addr
-	manager *devicelease.Manager
-	devices *ProxySourceReports
-
-	admit      sync.Once
-	id         int
-	credential string
-	admitErr   error
-
-	mu            sync.Mutex
-	closed        bool
-	lease         *devicelease.Handle
-	releaseSource func()
-}
-
-func (c *proxyDeviceConn) AuthorizeProxyDevice(ctx context.Context, id int, credential string) error {
-	if !c.source.IsValid() {
-		return nil
-	}
-	if c.manager == nil || id <= 0 || credential == "" {
-		return devicelease.ErrDenied
-	}
-	c.admit.Do(func() {
-		c.id, c.credential = id, credential
-		lease, err := c.manager.Acquire(ctx, id, credential, c.source.String(), func() { c.Close() })
-		if err != nil {
-			c.admitErr = err
-			return
-		}
-		c.mu.Lock()
-		if c.closed {
-			c.mu.Unlock()
-			lease.Close()
-			c.admitErr = devicelease.ErrDenied
-			return
-		}
-		c.lease = lease
-		c.releaseSource = c.devices.Track(id, c.source)
-		c.mu.Unlock()
-	})
-	if c.admitErr != nil {
-		return c.admitErr
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed || c.id != id || c.credential != credential || !c.lease.Valid() {
-		return devicelease.ErrDenied
-	}
-	return nil
-}
-
-func (c *proxyDeviceConn) Close() error {
-	err := c.optionalProxyConn.Close()
-	c.mu.Lock()
-	c.closed = true
-	lease := c.lease
-	releaseSource := c.releaseSource
-	c.releaseSource = nil
-	c.mu.Unlock()
-	if releaseSource != nil {
-		releaseSource()
-	}
-	if lease != nil {
-		lease.Close()
-	}
-	return err
 }
 
 func optionalProxySource(reader *bufio.Reader) (*net.TCPAddr, error) {
@@ -229,18 +142,13 @@ type OptionalProxyReporter interface {
 	OptionalProxySources() map[int][]string
 }
 
-// ProxyDeviceReporter exposes only admitted v5 addresses, with no socket-peer fallback.
-type ProxyDeviceReporter interface {
-	ProxyDeviceIPs() map[int][]string
-}
-
 // ProxySourceReports keeps a live snapshot separate from socket-based device state.
 type ProxySourceReports struct {
 	mu    sync.Mutex
 	users map[int]map[netip.Addr]int
 }
 
-// Track is called after authentication and admission. Its release belongs to the tracked stream.
+// Track is called after protocol authentication. Its release belongs to the tracked stream.
 func (r *ProxySourceReports) Track(user int, claimed netip.Addr) func() {
 	if user <= 0 || !claimed.IsValid() {
 		return nil

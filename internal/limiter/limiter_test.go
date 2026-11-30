@@ -93,37 +93,3 @@ func TestUpdateUsers_ReplacesAll(t *testing.T) {
 		t.Errorf("expected removed=[1], got %v", removed)
 	}
 }
-
-func TestGetDeviceLimitByUUID(t *testing.T) {
-	l := New()
-	l.UpdateUsers([]model.UserSpec{
-		{ID: 1, UUID: "u1", DeviceLimit: 3},
-		{ID: 2, UUID: "u2", DeviceLimit: 0},
-	})
-
-	// User with device limit
-	limit, ok := l.GetDeviceLimitByUUID("u1")
-	if !ok || limit != 3 {
-		t.Errorf("expected (3, true), got (%d, %v)", limit, ok)
-	}
-
-	// User without device limit
-	_, ok = l.GetDeviceLimitByUUID("u2")
-	if ok {
-		t.Error("expected (_, false) for user with no device limit")
-	}
-
-	// Unknown UUID
-	_, ok = l.GetDeviceLimitByUUID("unknown")
-	if ok {
-		t.Error("expected (_, false) for unknown UUID")
-	}
-}
-
-func TestSnapshotMetrics(t *testing.T) {
-	l := New()
-	m := l.SnapshotMetrics()
-	if m.DeviceLimitEvents != 0 {
-		t.Errorf("expected 0 events initially, got %d", m.DeviceLimitEvents)
-	}
-}

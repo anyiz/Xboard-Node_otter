@@ -49,16 +49,11 @@ type SingBox struct {
 	// connTracker is our lightweight in-process byte/IP tracker.
 	// Created fresh on every Start (full restart).
 	// Survives Reload (hot-swap) since live connections persist.
-	connTracker  *ConnTracker
-	proxyDevices kernel.ProxySourceReports
+	connTracker *ConnTracker
 
 	// speedLimitFunc resolves a user UUID to a *rate.Limiter.
 	// Set once by SetSpeedLimitFunc and forwarded to every new ConnTracker.
 	speedLimitFunc func(string) *rate.Limiter
-
-	// deviceLimitFunc resolves a user UUID to (limit, hasLimit) for gate-keeping.
-	// Set once by SetDeviceLimitFunc and forwarded to every new ConnTracker.
-	deviceLimitFunc func(string) (int, bool)
 
 	// trackerRegistered prevents duplicate AppendTracker calls on the same
 	// Router instance during Reload. Reset to false on full restart.
@@ -76,7 +71,6 @@ func (s *SingBox) Name() string { return "sing-box" }
 func (s *SingBox) Capabilities() kernel.Capabilities {
 	return kernel.Capabilities{
 		PerUserSpeedLimit:    true,
-		DeviceLimit:          true,
 		BuiltInTrafficStats:  false,
 		AliveIPTracking:      true,
 		ForceCloseConnection: false,
@@ -92,12 +86,6 @@ func (s *SingBox) Protocols() []string {
 }
 
 func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
-	if err := kernel.ValidateStrict(s.cfg, nodeConfig); err != nil {
-		return err
-	}
-	if err := kernel.ValidateProxyDeviceLimit(s.cfg, nodeConfig); err != nil {
-		return err
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -135,24 +123,12 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 
 	// Fresh tracker on full restart.
 	s.connTracker = NewConnTracker(0)
-	s.connTracker.leases = s.cfg.LeaseManager
 	s.connTracker.SetUserMap(buildUserMap(users))
 	if s.speedLimitFunc != nil {
 		s.connTracker.SetSpeedLimitFunc(s.speedLimitFunc)
 	}
-	if s.deviceLimitFunc != nil {
-		s.connTracker.SetDeviceLimitFunc(s.deviceLimitFunc)
-	}
-
 	s.trackerRegistered = false
 	s.registerTracker(ctx)
-	if (s.cfg.StrictDeviceLeases || kernel.UsesProxyDeviceLimit(s.cfg, nodeConfig)) && !s.trackerRegistered {
-		instance.Close()
-		cancel()
-		s.connTracker = oldTracker
-		return fmt.Errorf("device admission tracker unavailable")
-	}
-
 	if err := instance.Start(); err != nil {
 		instance.Close()
 		cancel()
@@ -210,12 +186,6 @@ func recycleOldBox(oldBox *box.Box, oldCancel context.CancelFunc, oldCtx context
 // Routes, outbounds, and the connTracker stay alive so in-flight connections
 // continue to be tracked correctly.
 func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
-	if err := kernel.ValidateStrict(s.cfg, nodeConfig); err != nil {
-		return err
-	}
-	if err := kernel.ValidateProxyDeviceLimit(s.cfg, nodeConfig); err != nil {
-		return err
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -338,13 +308,11 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 }
 
 func (s *SingBox) optionalProxyContext(ctx context.Context, nodeConfig *model.NodeSpec) context.Context {
-	if read := kernel.ProxySourceReaderFor(s.cfg, nodeConfig, &s.proxyDevices); read != nil {
+	if read := kernel.ProxySourceReaderFor(s.cfg, nodeConfig); read != nil {
 		return listener.ContextWithOptionalProxy(ctx, nodeConfig.ServerPort, read)
 	}
 	return ctx
 }
-
-func (s *SingBox) ProxyDeviceIPs() map[int][]string { return s.proxyDevices.Snapshot() }
 
 func (s *SingBox) OptionalProxySources() map[int][]string {
 	if tracker := s.connTrackerSafe(); tracker != nil {
@@ -431,35 +399,6 @@ func (s *SingBox) SetSpeedLimitFunc(fn func(uuid string) *rate.Limiter) {
 	s.speedLimitFunc = fn
 	if s.connTracker != nil {
 		s.connTracker.SetSpeedLimitFunc(fn)
-	}
-}
-
-// SetDeviceLimitFunc configures per-user device limit gate-keeping.
-// Connections exceeding the limit are rejected at connect time.
-func (s *SingBox) SetDeviceLimitFunc(fn func(uuid string) (int, bool)) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.deviceLimitFunc = fn
-	if s.connTracker != nil {
-		s.connTracker.SetDeviceLimitFunc(fn)
-	}
-}
-
-// UpdateGlobalDevices updates the global device state from panel (for multi-node).
-func (s *SingBox) UpdateGlobalDevices(users map[int][]string) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.connTracker != nil {
-		s.connTracker.UpdateGlobalDevices(users)
-	}
-}
-
-// ClearGlobalDevices clears the global device state (on WS disconnect).
-func (s *SingBox) ClearGlobalDevices() {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.connTracker != nil {
-		s.connTracker.ClearGlobalDevices()
 	}
 }
 

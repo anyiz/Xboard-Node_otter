@@ -3,7 +3,7 @@ package xray
 import (
 	"context"
 	"fmt"
-	"sync/atomic"
+	"net/netip"
 	"testing"
 
 	"github.com/cedar2025/xboard-node/internal/config"
@@ -37,7 +37,7 @@ func counterName(userID int, direction string) string {
 	return fmt.Sprintf("user>>>%s>>>traffic>>>%s", userEmail(userID), direction)
 }
 
-func newStatsBackedXray(t *testing.T, users []model.UserSpec, ld *LimitDispatcher) (*Xray, xraystats.Manager) {
+func newStatsBackedXray(t *testing.T, users []model.UserSpec, ld *connectionDispatcher) (*Xray, xraystats.Manager) {
 	t.Helper()
 	mgr := newStatsManager(t)
 	inst := new(xrayCore.Instance)
@@ -46,7 +46,7 @@ func newStatsBackedXray(t *testing.T, users []model.UserSpec, ld *LimitDispatche
 	}
 	x := New(config.KernelConfig{Type: "xray"})
 	x.instance = inst
-	x.limitDispatcher = ld
+	x.connectionDispatcher = ld
 	x.users = users
 	x.cumTraffic = make(map[int][2]int64)
 	x.running.Store(true)
@@ -59,18 +59,9 @@ func TestXrayGetUserTrafficUsesBuiltInStatsAndDispatcherState(t *testing.T) {
 		{ID: 2, UUID: "uuid-2"},
 	}
 
-	ld := newTestDispatcher()
-	email1 := userEmail(1)
-	email2 := userEmail(2)
-	ld.UpdateLimits(map[string]int{email1: 1, email2: 2}, nil, nil)
-	ld.mu.Lock()
-	ld.limitedIPs[email1] = map[string]int{"1.1.1.1": 1}
-	ld.mu.Unlock()
-	ref := &atomic.Int64{}
-	ref.Store(1)
-	ic := &ipCounter{}
-	ic.ips.Store("2.2.2.2", ref)
-	ld.unlimitedIPs.Store(email2, ic)
+	ld := &connectionDispatcher{}
+	ld.socketIPs.Track(1, netip.MustParseAddr("1.1.1.1"))
+	ld.socketIPs.Track(2, netip.MustParseAddr("2.2.2.2"))
 	ld.connCount.Store(7)
 
 	x, mgr := newStatsBackedXray(t, users, ld)
@@ -97,10 +88,10 @@ func TestXrayGetUserTrafficUsesBuiltInStatsAndDispatcherState(t *testing.T) {
 		t.Fatalf("traffic[2] = %v, want [50 80]", got)
 	}
 	if !aliveIPs[1]["1.1.1.1"] {
-		t.Fatal("expected limited-user IP to be reported")
+		t.Fatal("expected first user's IP to be reported")
 	}
 	if !aliveIPs[2]["2.2.2.2"] {
-		t.Fatal("expected unlimited-user IP to be reported")
+		t.Fatal("expected second user's IP to be reported")
 	}
 
 	up1.Add(30)
@@ -117,26 +108,13 @@ func TestXrayGetUserTrafficUsesBuiltInStatsAndDispatcherState(t *testing.T) {
 	}
 }
 
-func TestXrayUpdateDispatcherLimitsPropagatesDeviceMetadata(t *testing.T) {
+func TestXrayUpdateDispatcherUsersMapsAuthenticatedIdentity(t *testing.T) {
 	x := New(config.KernelConfig{Type: "xray"})
-	ld := newTestDispatcher()
-	x.limitDispatcher = ld
-
-	users := []model.UserSpec{
-		{ID: 7, UUID: "uuid-7", DeviceLimit: 2, SpeedLimit: 12},
-		{ID: 9, UUID: "uuid-9", DeviceLimit: 0, SpeedLimit: 0},
-	}
-
-	x.updateDispatcherLimits(users)
-
-	if got := ld.deviceLimits[userEmail(7)]; got != 2 {
-		t.Fatalf("deviceLimits[email] = %d, want 2", got)
-	}
-	if got := ld.deviceLimits["uuid-7"]; got != 2 {
-		t.Fatalf("deviceLimits[uuid] = %d, want 2", got)
-	}
-	if _, ok := ld.deviceLimits[userEmail(9)]; ok {
-		t.Fatal("unexpected device limit entry for unlimited user")
+	dispatcher := &connectionDispatcher{}
+	x.connectionDispatcher = dispatcher
+	x.updateDispatcherUsers([]model.UserSpec{{ID: 7, UUID: "uuid-7", SpeedLimit: 12}})
+	if dispatcher.emailToUID[userEmail(7)] != 7 || dispatcher.emailToUID["uuid-7"] != 7 {
+		t.Fatalf("unexpected authenticated identity map: %v", dispatcher.emailToUID)
 	}
 }
 
@@ -162,18 +140,16 @@ func TestXraySetSpeedLimitFuncUsesPatchedCorePath(t *testing.T) {
 	}
 }
 
-
 func TestXrayCapabilities(t *testing.T) {
 	x := New(config.KernelConfig{Type: "xray"})
 	caps := x.Capabilities()
-	if !caps.PerUserSpeedLimit || !caps.DeviceLimit || !caps.BuiltInTrafficStats || !caps.AliveIPTracking {
+	if !caps.PerUserSpeedLimit || !caps.BuiltInTrafficStats || !caps.AliveIPTracking {
 		t.Fatalf("unexpected positive xray capabilities: %+v", caps)
 	}
 	if caps.ForceCloseConnection || caps.ForceCloseUser {
 		t.Fatalf("unexpected force-close xray capabilities: %+v", caps)
 	}
 }
-
 
 func TestXrayUpdateBandwidthLimitsWritesPatchedCoreFeature(t *testing.T) {
 	inst := new(xrayCore.Instance)
@@ -189,7 +165,6 @@ func TestXrayUpdateBandwidthLimitsWritesPatchedCoreFeature(t *testing.T) {
 		t.Fatal("expected patched bandwidth feature to receive user limiter")
 	}
 }
-
 
 func TestXrayUpdateBandwidthLimitsUsesSpeedLimitFunc(t *testing.T) {
 	inst := new(xrayCore.Instance)
@@ -213,7 +188,6 @@ func TestXrayUpdateBandwidthLimitsUsesSpeedLimitFunc(t *testing.T) {
 	}
 }
 
-
 func TestXrayUpdateBandwidthLimitsFallsBackToUserSpeed(t *testing.T) {
 	inst := new(xrayCore.Instance)
 	bm := featurebandwidth.New()
@@ -229,17 +203,16 @@ func TestXrayUpdateBandwidthLimitsFallsBackToUserSpeed(t *testing.T) {
 	}
 }
 
-
-func TestXrayUpdateUsersLimitOnlyRefreshesDispatcherAndBandwidth(t *testing.T) {
+func TestXrayUpdateUsersRefreshesBandwidthWithoutReplacingUsers(t *testing.T) {
 	x := New(config.KernelConfig{Type: "xray"})
-	ld := newTestDispatcher()
+	ld := &connectionDispatcher{}
 	inst := new(xrayCore.Instance)
 	bm := featurebandwidth.New()
 	if err := inst.AddFeature(bm); err != nil {
 		t.Fatalf("Instance.AddFeature(bandwidth) error = %v", err)
 	}
 	x.instance = inst
-	x.limitDispatcher = ld
+	x.connectionDispatcher = ld
 	x.users = []model.UserSpec{{ID: 1, UUID: "uuid-1", DeviceLimit: 1, SpeedLimit: 8}}
 
 	added, removed, err := x.UpdateUsers([]model.UserSpec{{ID: 1, UUID: "uuid-1", DeviceLimit: 3, SpeedLimit: 16}})
@@ -249,9 +222,6 @@ func TestXrayUpdateUsersLimitOnlyRefreshesDispatcherAndBandwidth(t *testing.T) {
 	if added != 0 || removed != 0 {
 		t.Fatalf("UpdateUsers() counts = (%d, %d), want (0, 0)", added, removed)
 	}
-	if got := ld.deviceLimits[userEmail(1)]; got != 3 {
-		t.Fatalf("device limit after refresh = %d, want 3", got)
-	}
 	if bm.GetUserLimiter(userEmail(1)) == nil {
 		t.Fatal("expected bandwidth limiter to be refreshed for unchanged user set")
 	}
@@ -260,8 +230,8 @@ func TestXrayUpdateUsersLimitOnlyRefreshesDispatcherAndBandwidth(t *testing.T) {
 func TestXrayRemoveUsersStopsKernelWhenLastUserRemoved(t *testing.T) {
 	x := New(config.KernelConfig{Type: "xray"})
 	x.instance = new(xrayCore.Instance)
-	ld := newTestDispatcher()
-	x.limitDispatcher = ld
+	ld := &connectionDispatcher{}
+	x.connectionDispatcher = ld
 	x.users = []model.UserSpec{{ID: 1, UUID: "uuid-1"}}
 	x.running.Store(true)
 

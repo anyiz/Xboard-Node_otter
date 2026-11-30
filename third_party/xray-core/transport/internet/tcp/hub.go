@@ -126,7 +126,6 @@ func (v *Listener) keepAccepting() {
 				}
 				conn, claimed = wrapped, source
 			}
-			admission, _ := conn.(internet.ProxyDeviceAdmission)
 			if v.tlsConfig != nil {
 				conn = tls.Server(conn, v.tlsConfig)
 			} else if v.realityConfig != nil {
@@ -138,8 +137,8 @@ func (v *Listener) keepAccepting() {
 			if v.authConfig != nil {
 				conn = v.authConfig.Server(conn)
 			}
-			if v.handleOptionalProxy != nil && (claimed.IsValid() || admission != nil) {
-				v.handleOptionalProxy(conn, claimed, admission)
+			if v.handleOptionalProxy != nil && claimed.IsValid() {
+				v.handleOptionalProxy(conn, claimed)
 			} else {
 				v.addConn(stat.Connection(conn))
 			}
