@@ -147,18 +147,31 @@ func TestOptionalProxyRealKernels(t *testing.T) {
 				{name: "PROXY with UNSPEC", prefix: proxyV2NoSource(0x21, 0x00)},
 			} {
 				t.Run(test.name, func(t *testing.T) {
+					before, _, _, err := k.GetUserTraffic(context.Background())
+					if err != nil {
+						t.Fatal(err)
+					}
 					conn, err := openVLESSWithPrefix(t, port, id, target, test.prefix)
 					if err != nil {
 						t.Fatal(err)
 					}
 					t.Cleanup(func() { conn.Close() })
-					traffic, alive, _, err := k.GetUserTraffic(context.Background())
+					_, alive, _, err := k.GetUserTraffic(context.Background())
 					if err != nil || !alive[1]["127.0.0.1"] || len(reporter.OptionalProxySources()) != 0 {
 						t.Fatalf("wrong socket peer or a false claim: alive=%v claims=%v error=%v", alive, reporter.OptionalProxySources(), err)
 					}
-					if traffic[1][0]+traffic[1][1] == 0 {
-						t.Fatalf("authenticated traffic was not counted: %v", traffic)
+					conn.Close()
+					// Echo delivery can precede the copy loop's final counter callback.
+					for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+						traffic, _, _, err := k.GetUserTraffic(context.Background())
+						if err != nil {
+							t.Fatal(err)
+						}
+						if traffic[1][0]+traffic[1][1] > before[1][0]+before[1][1] {
+							return
+						}
 					}
+					t.Fatalf("authenticated traffic was not counted after connection close: before=%v", before[1])
 				})
 			}
 
