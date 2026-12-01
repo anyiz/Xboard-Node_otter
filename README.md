@@ -63,6 +63,10 @@ The node authenticates connections with its last synchronized credentials and ap
 
 Headerless connections and complete LOCAL, UNSPEC or TCP headers with unspecified addresses follow the ordinary credential check and produce no source claim. Invalid or truncated frames are rejected. REST sends the full authenticated source snapshot as `metrics.optional_proxy_sources`. WebSocket sends it in `node.status` data, with `node_id` for machine nodes. Reports continue for unchanged and empty snapshots. The legacy `alive` and `online` reports retain their socket-based behavior.
 
+## Xray TCP timing
+
+To diagnose connection setup, start the node with `XRAY_CONNECTION_TIMING=1` and `kernel.log_level: info`. Native TCP logs optional PROXY detection and REALITY negotiation when used. Freedom logs elapsed time from the inbound worker to outbound setup, DNS events when available, dial completion, and arrival of the first target bytes. The inbound worker interval can include lazy TLS, protocol authentication, and routing. Client-side timings also include the relay and delivery back to the client. Leave timing disabled for throughput measurements.
+
 ## Extensions
 
 - Custom routes: [docs-custom-routes.md](docs-custom-routes.md)

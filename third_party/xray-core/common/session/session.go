@@ -4,6 +4,8 @@ package session // import "github.com/xtls/xray-core/common/session"
 import (
 	"context"
 	"math/rand"
+	"os"
+	"time"
 
 	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
@@ -32,8 +34,12 @@ func ExportIDToError(ctx context.Context) errors.ExportOption {
 	}
 }
 
+// ConnectionTiming enables diagnostic timing logs for TCP setup.
+var ConnectionTiming = os.Getenv("XRAY_CONNECTION_TIMING") == "1"
+
 // Inbound is the metadata of an inbound connection.
 type Inbound struct {
+	WorkerStarted time.Time
 	// Source address of the inbound connection.
 	Source net.Destination
 	// Local address of the inbound connection.

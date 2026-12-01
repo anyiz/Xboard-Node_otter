@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/config"
@@ -50,14 +51,6 @@ func ProxySourceReaderFor(cfg config.KernelConfig, node *model.NodeSpec) ProxySo
 
 // ReadOptionalProxy preserves the socket addresses and returns the claimed source separately.
 func ReadOptionalProxy(conn net.Conn) (net.Conn, netip.Addr, error) {
-	wrapped, source, err := readOptionalProxy(conn)
-	if err != nil {
-		return nil, netip.Addr{}, err
-	}
-	return wrapped, source, nil
-}
-
-func readOptionalProxy(conn net.Conn) (*optionalProxyConn, netip.Addr, error) {
 	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		return nil, netip.Addr{}, err
 	}
@@ -72,8 +65,15 @@ func readOptionalProxy(conn net.Conn) (*optionalProxyConn, netip.Addr, error) {
 	var claimed netip.Addr
 	if source != nil {
 		claimed, _ = netip.AddrFromSlice(source.IP)
+		claimed = claimed.Unmap()
 	}
-	return &optionalProxyConn{Conn: conn, reader: reader}, claimed.Unmap(), nil
+	if reader.Buffered() == 0 {
+		return conn, claimed, nil
+	}
+	// Replay only the bytes already read by the parser. Later reads go
+	// directly to conn, so forwarding can safely recover the original socket.
+	prefetched, _ := reader.Peek(reader.Buffered())
+	return &optionalProxyConn{Conn: conn, prefetched: prefetched}, claimed, nil
 }
 
 func optionalProxySource(reader *bufio.Reader) (*net.TCPAddr, error) {
@@ -124,10 +124,37 @@ func discardProxyV2(reader *bufio.Reader, prefix []byte) error {
 
 type optionalProxyConn struct {
 	net.Conn
-	reader *bufio.Reader
+	readMu     sync.Mutex
+	prefetched []byte
+	drained    atomic.Bool
 }
 
-func (c *optionalProxyConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
+func (c *optionalProxyConn) Read(p []byte) (int, error) {
+	if !c.drained.Load() {
+		c.readMu.Lock()
+		if len(c.prefetched) > 0 {
+			n := copy(p, c.prefetched)
+			c.prefetched = c.prefetched[n:]
+			if len(c.prefetched) == 0 {
+				c.prefetched = nil
+				c.drained.Store(true)
+			}
+			c.readMu.Unlock()
+			return n, nil
+		}
+		c.readMu.Unlock()
+	}
+	return c.Conn.Read(p)
+}
+
+// OptionalProxyRawConn lets Xray recover the socket after all prefetched bytes
+// have been delivered. A nil result means reads must still use this wrapper.
+func (c *optionalProxyConn) OptionalProxyRawConn() net.Conn {
+	if c.drained.Load() {
+		return c.Conn
+	}
+	return nil
+}
 
 // CloseWrite preserves the TCP half-close required by REALITY and stream forwarding.
 func (c *optionalProxyConn) CloseWrite() error {

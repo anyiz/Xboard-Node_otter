@@ -3,7 +3,11 @@ package freedom
 import (
 	"context"
 	"crypto/rand"
+	stderrors "errors"
 	"io"
+	"net/http/httptrace"
+	"slices"
+	"syscall"
 	"time"
 
 	"github.com/pires/go-proxyproto"
@@ -75,6 +79,49 @@ func isValidAddress(addr *net.IPOrDomain) bool {
 	return a != net.AnyIP && a != net.AnyIPv6
 }
 
+const maxTCPDialAttempts = 5
+
+type tcpDialRetry struct {
+	alternates []net.Address
+}
+
+// Keep only the candidates that could still be tried within the dial budget.
+// IPAddress normalizes IPv4-mapped answers. Never mutate the resolver's slice.
+func alternateIPs(ips []net.IP, first int) []net.Address {
+	selected := net.IPAddress(ips[first])
+	var alternates []net.Address
+	for offset := 1; offset < len(ips) && len(alternates) < maxTCPDialAttempts-1; offset++ {
+		ip := net.IPAddress(ips[(first+offset)%len(ips)])
+		if ip != nil && ip != selected && !slices.Contains(alternates, ip) {
+			alternates = append(alternates, ip)
+		}
+	}
+	return alternates
+}
+
+func (r *tcpDialRetry) run(ctx context.Context, dial func(context.Context) error) error {
+	var err error
+	for attempt := 0; attempt < maxTCPDialAttempts; attempt++ {
+		tryNextNow := len(r.alternates) > 0 && stderrors.Is(err, syscall.ECONNREFUSED)
+		if attempt > 1 && !tryNextNow {
+			timer := time.NewTimer(time.Duration(attempt-1) * 100 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		if err = dial(ctx); err == nil {
+			return nil
+		}
+	}
+	return err
+}
+
 // Process implements proxy.Outbound.
 func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
 	outbounds := session.OutboundsFromContext(ctx)
@@ -110,31 +157,64 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	output := link.Writer
 
 	var conn stat.Connection
-	err := retry.ExponentialBackoff(5, 100).On(func() error {
+	var tcpRetry tcpDialRetry
+	var dialStarted time.Time
+	traceTCP := session.ConnectionTiming && destination.Network == net.Network_TCP
+	if traceTCP {
+		dialStarted = time.Now()
+		if inbound != nil && !inbound.WorkerStarted.IsZero() {
+			errors.LogInfo(ctx, "connection timing: inbound worker to freedom ", dialStarted.Sub(inbound.WorkerStarted))
+		}
+	}
+	dialAttempt := func(ctx context.Context) error {
 		dialDest := destination
-		if h.config.DomainStrategy.HasStrategy() && dialDest.Address.Family().IsDomain() {
+		var resolved []net.IP
+		var selected int
+		if len(tcpRetry.alternates) > 0 {
+			dialDest.Address = tcpRetry.alternates[0]
+			tcpRetry.alternates = tcpRetry.alternates[1:]
+			errors.LogInfo(ctx, "dialing to ", dialDest)
+		} else if h.config.DomainStrategy.HasStrategy() && dialDest.Address.Family().IsDomain() {
 			strategy := h.config.DomainStrategy
 			if destination.Network == net.Network_UDP && origTargetAddr != nil && outGateway == nil {
 				strategy = strategy.GetDynamicStrategy(origTargetAddr.Family())
 			}
+			var dnsStarted time.Time
+			if traceTCP {
+				dnsStarted = time.Now()
+			}
 			ips, err := internet.LookupForIP(dialDest.Address.Domain(), strategy, outGateway)
+			if traceTCP {
+				errors.LogInfo(ctx, "connection timing: explicit DNS duration ", time.Since(dnsStarted))
+			}
 			if err != nil {
 				errors.LogInfoInner(ctx, err, "failed to get IP address for domain ", dialDest.Address.Domain())
 				if h.config.DomainStrategy.ForceIP() {
 					return err
 				}
 			} else {
-				dialDest = net.Destination{
-					Network: dialDest.Network,
-					Address: net.IPAddress(ips[dice.Roll(len(ips))]),
-					Port:    dialDest.Port,
-				}
+				resolved = ips
+				selected = dice.Roll(len(ips))
+				dialDest.Address = net.IPAddress(ips[selected])
 				errors.LogInfo(ctx, "dialing to ", dialDest)
 			}
 		}
 
+		if traceTCP {
+			ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+				DNSStart: func(httptrace.DNSStartInfo) {
+					errors.LogInfo(ctx, "connection timing: system DNS start at ", time.Since(dialStarted))
+				},
+				DNSDone: func(httptrace.DNSDoneInfo) {
+					errors.LogInfo(ctx, "connection timing: system DNS done at ", time.Since(dialStarted))
+				},
+			})
+		}
 		rawConn, err := dialer.Dial(ctx, dialDest)
 		if err != nil {
+			if destination.Network == net.Network_TCP && len(resolved) > 1 {
+				tcpRetry.alternates = alternateIPs(resolved, selected)
+			}
 			return err
 		}
 
@@ -151,7 +231,21 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 
 		conn = rawConn
 		return nil
-	})
+	}
+	var err error
+	if destination.Network == net.Network_TCP {
+		dialCtx, cancelDial := context.WithCancel(ctx)
+		defer cancelDial()
+		// Stop the budget timer on success: chained transports may retain dialCtx.
+		budget := time.AfterFunc(16*time.Second, cancelDial)
+		err = tcpRetry.run(dialCtx, dialAttempt)
+		budget.Stop()
+	} else {
+		err = retry.ExponentialBackoff(5, 100).On(func() error { return dialAttempt(ctx) })
+	}
+	if traceTCP {
+		errors.LogInfo(ctx, "connection timing: outbound dial finished in ", time.Since(dialStarted), " success=", err == nil)
+	}
 	if err != nil {
 		return errors.New("failed to open connection to ", destination).Base(err)
 	}
@@ -211,6 +305,25 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 
 	responseDone := func() error {
 		defer timer.SetTimeout(plcy.Timeouts.UplinkOnly)
+		if traceTCP {
+			first := buf.New()
+			n, err := first.ReadFrom(conn)
+			if n > 0 {
+				errors.LogInfo(ctx, "connection timing: first target byte since dial start ", time.Since(dialStarted))
+				timer.Update()
+				if writeErr := output.WriteMultiBuffer(buf.MultiBuffer{first}); writeErr != nil {
+					return writeErr
+				}
+			} else {
+				first.Release()
+			}
+			if err == io.EOF {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
 		if destination.Network == net.Network_TCP && useSplice && proxy.IsRAWTransportWithoutSecurity(conn) { // it would be tls conn in special use case of MITM, we need to let link handle traffic
 			var writeConn net.Conn
 			var inTimer *signal.ActivityTimer

@@ -111,12 +111,17 @@ func (w *tcpWorker) callback(conn stat.Connection, claimed netip.Addr) {
 			WriteCounter: w.downlinkCounter,
 		}
 	}
+	var workerStarted time.Time
+	if session.ConnectionTiming {
+		workerStarted = time.Now()
+	}
 	ctx = session.ContextWithInbound(ctx, &session.Inbound{
-		Source:  net.DestinationFromAddr(conn.RemoteAddr()),
-		Local:   net.DestinationFromAddr(conn.LocalAddr()),
-		Gateway: net.TCPDestination(w.address, w.port),
-		Tag:     w.tag,
-		Conn:    conn,
+		WorkerStarted: workerStarted,
+		Source:        net.DestinationFromAddr(conn.RemoteAddr()),
+		Local:         net.DestinationFromAddr(conn.LocalAddr()),
+		Gateway:       net.TCPDestination(w.address, w.port),
+		Tag:           w.tag,
+		Conn:          conn,
 	})
 
 	content := new(session.Content)

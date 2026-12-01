@@ -7,6 +7,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 	"testing"
@@ -24,6 +25,7 @@ import (
 	xmux "github.com/xtls/xray-core/common/mux"
 	xnet "github.com/xtls/xray-core/common/net"
 	xprotocol "github.com/xtls/xray-core/common/protocol"
+	xproxy "github.com/xtls/xray-core/proxy"
 )
 
 func openVLESSMux(t *testing.T, port int, ticket uuid.UUID, source string, target int) (net.Conn, error) {
@@ -87,6 +89,62 @@ func openVLESSMux(t *testing.T, port int, ticket uuid.UUID, source string, targe
 		streams[frame.SessionID] += string(data)
 	}
 	return conn, nil
+}
+
+func TestOptionalProxyPreservesPrefetchBeforeRawForwarding(t *testing.T) {
+	claimed := netip.MustParseAddr("198.51.100.10")
+	header, err := pp.HeaderProxyFromAddrs(2,
+		&net.TCPAddr{IP: claimed.AsSlice(), Port: 12345},
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443},
+	).Format()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		header []byte
+		source netip.Addr
+	}{
+		{name: "headerless"},
+		{name: "PROXY v2", header: header, source: claimed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, socket := net.Pipe()
+			defer client.Close()
+			defer socket.Close()
+			client.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			const prefetched = "first payload"
+			const deferred = "next payload"
+			go func() {
+				if _, err := client.Write(append(slices.Clone(tc.header), prefetched...)); err == nil {
+					_, _ = io.WriteString(client, deferred)
+				}
+			}()
+
+			conn, source, err := kernel.ReadOptionalProxy(socket)
+			if err != nil || source != tc.source {
+				t.Fatalf("unexpected PROXY result: source=%v err=%v", source, err)
+			}
+			conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			for _, part := range []string{prefetched[:1], prefetched[1:]} {
+				if raw, _, _ := xproxy.UnwrapRawConn(conn); raw != conn {
+					t.Fatal("Xray bypassed unread prefetched data")
+				}
+				got := make([]byte, len(part))
+				if _, err := io.ReadFull(conn, got); err != nil || string(got) != part {
+					t.Fatalf("wrong prefetched data: %q err=%v", got, err)
+				}
+			}
+			raw, _, _ := xproxy.UnwrapRawConn(conn)
+			if raw != socket {
+				t.Fatal("Xray did not recover the socket after draining prefetched data")
+			}
+			got := make([]byte, len(deferred))
+			if _, err := io.ReadFull(raw, got); err != nil || string(got) != deferred {
+				t.Fatalf("wrong data after switching to the raw socket: %q err=%v", got, err)
+			}
+		})
+	}
 }
 
 func TestOptionalProxyRealKernels(t *testing.T) {

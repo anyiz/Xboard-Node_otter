@@ -11,6 +11,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/reality"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -118,7 +119,14 @@ func (v *Listener) keepAccepting() {
 		go func() {
 			var claimed netip.Addr
 			if v.readOptionalProxy != nil {
+				var started time.Time
+				if session.ConnectionTiming {
+					started = time.Now()
+				}
 				wrapped, source, readErr := v.readOptionalProxy(conn)
+				if session.ConnectionTiming {
+					errors.LogInfo(context.Background(), "connection timing: optional PROXY detection ", time.Since(started))
+				}
 				if readErr != nil {
 					conn.Close()
 					errors.LogDebugInner(context.Background(), readErr, "invalid optional PROXY header")
@@ -129,9 +137,16 @@ func (v *Listener) keepAccepting() {
 			if v.tlsConfig != nil {
 				conn = tls.Server(conn, v.tlsConfig)
 			} else if v.realityConfig != nil {
+				var started time.Time
+				if session.ConnectionTiming {
+					started = time.Now()
+				}
 				if conn, err = reality.Server(conn, v.realityConfig); err != nil {
 					errors.LogInfo(context.Background(), err.Error())
 					return
+				}
+				if session.ConnectionTiming {
+					errors.LogInfo(context.Background(), "connection timing: REALITY handshake ", time.Since(started))
 				}
 			}
 			if v.authConfig != nil {

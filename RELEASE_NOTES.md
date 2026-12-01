@@ -1,9 +1,10 @@
-# Xboard-Node Otter v1.13-otter.8
+# Xboard-Node Otter v1.13-otter.9
 
-Authenticates connections locally with the node's last synchronized credentials. Established and new connections using those credentials keep working when the panel is slow or disconnected. The first startup still needs its initial configuration and credential snapshot.
+This release improves Xray VLESS Vision downloads and TCP connection retries. Existing node configuration and panel credentials remain compatible.
 
-Removes device lease requests and per-user device count admission checks. PROXY v2 source detection remains available on the original supported TCP listeners. The node reports complete authenticated source snapshots over HTTP and WebSocket, including unchanged and empty snapshots. The panel can deduplicate the sources across nodes and use them for alerts.
+- Vision can recover the TCP socket after optional PROXY v2 parsing and switch to direct forwarding at a TLS record boundary even when the record spans multiple reads. The same listener accepts authenticated connections with and without a PROXY header.
+- Linux bulk downloads start with splice. On sustained high-speed transfers the node compares splice and buffered copying on that connection. Both paths report traffic during transfer. Per-user download limits also apply to large writes.
+- When Xray Freedom explicitly resolves a TCP destination to multiple IP addresses, a failed attempt tries another distinct address within the shared five-attempt budget. An explicit refusal with an available alternative skips backoff.
+- Optional connection timing logs cover the TCP listener and Freedom outbound. Enable them with `XRAY_CONNECTION_TIMING=1` and `kernel.log_level: info`.
 
-The node advertises `X-Device-Policy: v4` for optional source telemetry. Legacy `strict` and `proxy_limit` requests fall back to optional source telemetry. User authentication, routing, bandwidth limits, and traffic reporting remain available.
-
-The release includes Linux amd64 and arm64 builds of the node and `xbctl`, `install.sh`, and `SHA256SUMS`. Pass `--version v1.13-otter.8` to the installer to pin the binaries to this release.
+Linux amd64 and arm64 assets include the node, `xbctl`, `install.sh` and `SHA256SUMS`. Pass `--version v1.13-otter.9` to the installer to select the binaries for this release.
