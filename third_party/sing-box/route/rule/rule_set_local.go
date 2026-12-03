@@ -114,6 +114,7 @@ func (s *LocalRuleSet) reloadFile(path string) error {
 		if err != nil {
 			return err
 		}
+		defer setFile.Close()
 		ruleSet, err = srs.Read(setFile, false)
 		if err != nil {
 			return err
@@ -197,12 +198,15 @@ func (s *LocalRuleSet) UnregisterCallback(element *list.Element[adapter.RuleSetU
 }
 
 func (s *LocalRuleSet) Close() error {
-	s.rules = nil
+	// In-flight matches may still hold the retired rules after a hot swap.
 	return common.Close(common.PtrOrNil(s.watcher))
 }
 
 func (s *LocalRuleSet) Match(metadata *adapter.InboundContext) bool {
-	for _, rule := range s.rules {
+	s.access.RLock()
+	rules := s.rules
+	s.access.RUnlock()
+	for _, rule := range rules {
 		if rule.Match(metadata) {
 			return true
 		}

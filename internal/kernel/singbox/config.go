@@ -66,10 +66,8 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	// Merge panel routes and static config routes
 	cfg["route"] = buildRoutes(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute))
 
-	// Automatically enable rule_set caching (cache_file) when panel routes
-	// reference geoip:/geosite: entries so that the downloaded .srs rule_set
-	// files survive across process restarts.
-	if kernel.NeedsGeoIP(nc.Routes) || kernel.NeedsGeoSite(nc.Routes) || kernel.NeedsGeoIPRules(nc.CustomRouteRules) || kernel.NeedsGeoSiteRules(nc.CustomRouteRules) {
+	// Embedded panel sets need no writable database or per-instance file lock.
+	if kernel.NeedsGeoIPRules(nc.CustomRouteRules) || kernel.NeedsGeoSiteRules(nc.CustomRouteRules) {
 		cfg["experimental"] = M{
 			"cache_file": M{
 				"enabled": true,
@@ -201,14 +199,46 @@ func buildRoutes(panelRoutes []model.RouteRule, customRules []model.CustomRouteR
 }
 
 func compilePanelRouteRule(pr model.RouteRule) []M {
+	if m := pr.Shared; m != nil {
+		var rules []M
+		d := M{"outbound": pr.Action}
+		if len(m.Full) > 0 {
+			d["domain"] = m.Full
+		}
+		if len(m.Suffix) > 0 {
+			d["domain_suffix"] = m.Suffix
+		}
+		if len(m.Keyword) > 0 {
+			d["domain_keyword"] = m.Keyword
+		}
+		if len(m.Regex) > 0 {
+			d["domain_regex"] = m.Regex
+		}
+		if len(d) > 1 {
+			rules = append(rules, d)
+		}
+		if len(m.CIDR) > 0 {
+			rules = append(rules, M{"action": "resolve", "ip_cidr": []string{"0.0.0.0/0", "::/0"}, "invert": true}, M{"ip_cidr": m.CIDR, "outbound": pr.Action})
+		}
+		return rules
+	}
 	if len(pr.Match) == 0 {
 		return nil
 	}
 
 	var domains, cidrs []string
+	var site, ip bool
 	for _, item := range pr.Match {
 		item = strings.TrimSpace(item)
 		if item == "" {
+			continue
+		}
+		switch panelGeoTag(pr.Action, item) {
+		case siteCN:
+			site = true
+			continue
+		case ipCN:
+			ip = true
 			continue
 		}
 		item = strings.TrimPrefix(item, "*.")
@@ -241,6 +271,16 @@ func compilePanelRouteRule(pr model.RouteRule) []M {
 			"domain_suffix": copyStrings(domains),
 			"outbound":      outbound,
 		})
+	}
+	if site {
+		compiled = append(compiled, M{"rule_set": siteCN, "action": "reject"})
+	}
+	if ip {
+		// Resolve only an unresolved destination, after domain-only rejects.
+		// sing-box retains these addresses for matching and direct dialing.
+		compiled = append(compiled,
+			M{"ip_cidr": []string{"0.0.0.0/0", "::/0"}, "invert": true, "action": "resolve"},
+			M{"rule_set": ipCN, "action": "reject"})
 	}
 	if len(cidrs) > 0 {
 		compiled = append(compiled, M{

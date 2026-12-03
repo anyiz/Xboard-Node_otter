@@ -1,9 +1,13 @@
 package model
 
-import "github.com/cedar2025/xboard-node/internal/config"
+import (
+	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/panel"
+)
 
 type NodeSpec struct {
-	OptionalProxySource bool `json:"optional_proxy_source"`
+	RouteLibrary        *panel.RouteLibrary `json:"route_library,omitempty"`
+	OptionalProxySource bool                `json:"optional_proxy_source"`
 	Protocol            string
 	ListenIP            string
 	ServerPort          int
@@ -56,10 +60,16 @@ type OutboundConfig struct {
 }
 
 type RouteRule struct {
+	Shared      *LibraryMatch `json:"-"`
 	ID          int
 	Match       []string
 	Action      string
 	ActionValue string
+}
+
+// LibraryMatch is the selected data from a verified immutable DAT release.
+type LibraryMatch struct {
+	Full, Suffix, Keyword, Regex, CIDR []string
 }
 
 type MultiplexConfig struct {

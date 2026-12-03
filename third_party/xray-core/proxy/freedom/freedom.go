@@ -174,6 +174,10 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			dialDest.Address = tcpRetry.alternates[0]
 			tcpRetry.alternates = tcpRetry.alternates[1:]
 			errors.LogInfo(ctx, "dialing to ", dialDest)
+		} else if len(ob.LibraryIPs) > 0 && h.config.DestinationOverride == nil {
+			resolved = ob.LibraryIPs
+			selected = dice.Roll(len(resolved))
+			dialDest.Address = net.IPAddress(resolved[selected])
 		} else if h.config.DomainStrategy.HasStrategy() && dialDest.Address.Family().IsDomain() {
 			strategy := h.config.DomainStrategy
 			if destination.Network == net.Network_UDP && origTargetAddr != nil && outGateway == nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"runtime"
+	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/process"
@@ -21,6 +22,7 @@ import (
 var _ adapter.Router = (*Router)(nil)
 
 type Router struct {
+	rulesMu           sync.RWMutex
 	ctx               context.Context
 	logger            log.ContextLogger
 	inbound           adapter.InboundManager
@@ -233,11 +235,15 @@ func (r *Router) Close() error {
 }
 
 func (r *Router) RuleSet(tag string) (adapter.RuleSet, bool) {
+	r.rulesMu.RLock()
+	defer r.rulesMu.RUnlock()
 	ruleSet, loaded := r.ruleSetMap[tag]
 	return ruleSet, loaded
 }
 
 func (r *Router) Rules() []adapter.Rule {
+	r.rulesMu.RLock()
+	defer r.rulesMu.RUnlock()
 	return r.rules
 }
 
@@ -249,10 +255,22 @@ func (r *Router) NeedFindProcess() bool {
 	return r.needFindProcess
 }
 
-func (r *Router) UpdateRules(rules []option.Rule, ruleSets []option.RuleSet) error {
+func (r *Router) UpdateRules(rules []option.Rule, ruleSets []option.RuleSet) (updateErr error) {
+	newRuleSetMap := make(map[string]adapter.RuleSet)
+	ruleCtx := R.WithRuleSets(r.ctx, newRuleSetMap)
 	newRules := make([]adapter.Rule, 0, len(rules))
+	defer func() {
+		if updateErr != nil {
+			for _, rule := range newRules {
+				rule.Close()
+			}
+			for _, set := range newRuleSetMap {
+				set.Close()
+			}
+		}
+	}()
 	for i, options := range rules {
-		rule, err := R.NewRule(r.ctx, r.logger, options, false)
+		rule, err := R.NewRule(ruleCtx, r.logger, options, false)
 		if err != nil {
 			return E.Cause(err, "parse rule[", i, "]")
 		}
@@ -260,7 +278,6 @@ func (r *Router) UpdateRules(rules []option.Rule, ruleSets []option.RuleSet) err
 	}
 
 	newRuleSets := make([]adapter.RuleSet, 0, len(ruleSets))
-	newRuleSetMap := make(map[string]adapter.RuleSet)
 	for i, options := range ruleSets {
 		if _, exists := newRuleSetMap[options.Tag]; exists {
 			return E.New("duplicate rule-set tag: ", options.Tag)
@@ -292,6 +309,7 @@ func (r *Router) UpdateRules(rules []option.Rule, ruleSets []option.RuleSet) err
 			ruleSetStartGroup.FastFail()
 			err := ruleSetStartGroup.Run(r.ctx)
 			if err != nil {
+				cacheContext.Close()
 				return err
 			}
 		}
@@ -312,12 +330,14 @@ func (r *Router) UpdateRules(rules []option.Rule, ruleSets []option.RuleSet) err
 			}
 		}
 
+		r.rulesMu.Lock()
 		oldRules := r.rules
 		oldRuleSets := r.ruleSets
 
 		r.rules = newRules
 		r.ruleSets = newRuleSets
 		r.ruleSetMap = newRuleSetMap
+		r.rulesMu.Unlock()
 
 		r.network.Initialize(r.ruleSets)
 

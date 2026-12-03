@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -77,6 +78,8 @@ type Service struct {
 	// metricsMu protects the state shared by the main loop and buildMetrics.
 	metricsMu            sync.RWMutex
 	devicePolicyRevision string
+	routeError           string          // protected by metricsMu
+	routePending         *model.NodeSpec // main loop only
 }
 
 // pullResult carries the outcome of an async pullViaAPI back to the main goroutine.
@@ -226,6 +229,12 @@ func (s *Service) Run(ctx context.Context) error {
 			s.reportDevices()
 
 		case <-pullTicker.C:
+			if s.routePending != nil {
+				s.metricsMu.Lock()
+				s.lastConfig = s.routePending
+				s.metricsMu.Unlock()
+				s.applyChanges(ctx, true, false)
+			}
 			// When WebSocket is connected, skip REST polling entirely.
 			// Config/user updates arrive via WS push.
 			if s.wsClient != nil && s.wsClient.IsConnected() {
@@ -319,7 +328,11 @@ func (s *Service) initialSetup(ctx context.Context) error {
 
 	s.applyRemoteOverrides(ctx, bootstrap.Config)
 	if !s.startKernel(bootstrap.Config, bootstrap.Users) {
-		return fmt.Errorf("start kernel")
+		if !s.restoreRoutes(bootstrap.Config, bootstrap.Users) && bootstrap.Config.RouteLibrary != nil {
+			s.routePending = bootstrap.Config
+		} else if !s.kernel.IsRunning() {
+			return fmt.Errorf("start kernel")
+		}
 	}
 	s.markMailboxReadyAndDrain(ctx)
 	return nil
@@ -546,10 +559,11 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 			return
 		}
 		newConfigHash := computeConfigHash(event.Config)
-		if newConfigHash == s.lastConfigHash {
+		if newConfigHash == s.lastConfigHash && s.routePending == nil {
 			return
 		}
 		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), event.Config, s.cert.TLSCert()); err != nil {
+			s.rejectRouteConfig(event.Config, err)
 			nlog.Core().Warn("ws config validation failed, ignoring update", "error", err)
 			return
 		}
@@ -558,6 +572,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 			s.nodeLog = nlog.ForNode(event.Config.Protocol, event.Config.ServerPort)
 		}
 		s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(event.Users)))
+		s.routePending = nil
 		s.metricsMu.Lock()
 		s.lastConfig = event.Config
 		s.metricsMu.Unlock()
@@ -612,6 +627,9 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 	}
 
 	currentConfigHash := s.lastConfigHash
+	if s.routePending != nil {
+		currentConfigHash = ""
+	}
 	certChanged := s.cert.CertRenewed()
 
 	go func() {
@@ -656,10 +674,12 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 
 	if result.config != nil {
 		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), result.config, s.cert.TLSCert()); err != nil {
+			s.rejectRouteConfig(result.config, err)
 			nlog.Core().Warn("runtime config validation failed", "error", err)
 			result.config = nil
 		} else {
 			configChanged = true
+			s.routePending = nil
 			// Initialize or update node logger
 			if s.nodeLog == nil {
 				s.nodeLog = nlog.ForNode(result.config.Protocol, result.config.ServerPort)
@@ -735,14 +755,16 @@ func (s *Service) restoreUserState(users []model.UserSpec, hash string) {
 // records the successfully applied state. Returns false on error.
 func (s *Service) startKernel(nc *model.NodeSpec, users []model.UserSpec) bool {
 	if err := s.kernel.Start(nc, users, s.cert.TLSCert()); err != nil {
+		if nc.RouteLibrary != nil {
+			s.metricsMu.Lock()
+			s.routeError = err.Error()
+			s.metricsMu.Unlock()
+		}
 		nlog.Core().Error("failed to start kernel", "error", err)
 		return false
 	}
 
-	s.metricsMu.Lock()
-	s.appliedState.Config = nc
-	s.appliedState.Users = users
-	s.metricsMu.Unlock()
+	s.recordRoutes(nc, users)
 
 	// Initialize node logger on first successful start
 	if s.nodeLog == nil {
@@ -782,6 +804,7 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 	if newHash != "" {
 		s.lastUserHash = newHash
 	}
+	s.appliedState.Users = s.lastUsers
 	if s.nodeLog != nil && (added > 0 || removed > 0) {
 		s.nodeLog.Info(fmt.Sprintf("users updated: +%d -%d", added, removed))
 	}
@@ -825,6 +848,7 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 		if s.nodeLog != nil && added > 0 {
 			s.nodeLog.Info(fmt.Sprintf("users added: +%d", added))
 		}
+		s.appliedState.Users = s.lastUsers
 
 	case "remove":
 		// Defensive check for empty or nil deltaUsers
@@ -850,6 +874,7 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 		if s.nodeLog != nil && removed > 0 {
 			s.nodeLog.Info(fmt.Sprintf("users removed: -%d", removed))
 		}
+		s.appliedState.Users = s.lastUsers
 
 	default:
 		nlog.Core().Warn(fmt.Sprintf("unknown user delta action: %s", action))
@@ -918,19 +943,44 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 	// decides whether to hot-swap users, reconstruct inbounds, or restart itself.
 	if configChanged && s.kernel.IsRunning() {
 		if err := s.kernel.Reload(s.lastConfig, s.lastUsers, s.cert.TLSCert()); err != nil {
+			last := s.appliedState.Config
+			if last != nil && (s.lastConfig.RouteLibrary != nil || last.RouteLibrary != nil || !reflect.DeepEqual(last.Routes, s.lastConfig.Routes)) {
+				s.routePending = s.lastConfig
+				s.metricsMu.Lock()
+				s.routeError = err.Error()
+				s.lastConfig = last
+				s.metricsMu.Unlock()
+				s.lastConfigHash = computeConfigHash(last)
+				if last.RouteLibrary == nil && s.cfg != nil && s.cfg.Kernel.ConfigDir != "" {
+					if e := s.saveRoutes(last); e != nil {
+						nlog.Core().Warn("cannot persist prior routes", "error", e)
+					}
+				}
+				nlog.Core().Warn("route update failed, retaining applied routes", "error", err)
+				if !reflect.DeepEqual(s.lastUsers, s.appliedState.Users) {
+					if _, _, e := s.kernel.UpdateUsers(s.lastUsers); e != nil {
+						s.restoreUserState(s.appliedState.Users, computeUserHash(s.appliedState.Users))
+					} else {
+						s.appliedState.Users = s.lastUsers
+					}
+				}
+				return
+			}
 			nlog.Core().Warn(fmt.Sprintf("reload failed, restarting: %v", err))
 			s.startKernel(s.lastConfig, s.lastUsers)
 		} else {
-			s.metricsMu.Lock()
-			s.appliedState.Config = s.lastConfig
-			s.appliedState.Users = s.lastUsers
-			s.metricsMu.Unlock()
+			s.recordRoutes(s.lastConfig, s.lastUsers)
 			if s.nodeLog != nil {
 				s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(s.lastUsers)))
 			}
 		}
 	} else if !s.kernel.IsRunning() {
-		s.startKernel(s.lastConfig, s.lastUsers)
+		if !s.startKernel(s.lastConfig, s.lastUsers) && s.lastConfig.RouteLibrary != nil {
+			request := s.lastConfig
+			if !s.restoreRoutes(request, s.lastUsers) {
+				s.routePending = request
+			}
+		}
 	}
 }
 
@@ -1019,9 +1069,22 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 	appliedConfig := s.appliedState.Config
 	wsClient := s.wsClient
 	revision := s.devicePolicyRevision
+	routeError := s.routeError
 	s.metricsMu.RUnlock()
 
 	m := make(map[string]interface{})
+	m["route_library_capability"] = 1
+	m["route_library_kernel"] = s.kernel.Name()
+	if s.kernel.Name() == "sing-box" {
+		m["route_library_kernel"] = "singbox"
+	}
+	m["route_library_version"], m["route_library_revision"], m["route_library_status"] = "", "", "unconfigured"
+	if appliedConfig != nil && appliedConfig.RouteLibrary != nil {
+		m["route_library_version"], m["route_library_revision"], m["route_library_status"] = appliedConfig.RouteLibrary.Version, appliedConfig.RouteLibrary.Revision, "applied"
+	}
+	if routeError != "" {
+		m["route_library_status"], m["route_library_error"] = "error", routeError
+	}
 	optionalActive := kernel.UsesOptionalProxy(s.cfg.Kernel, appliedConfig) && s.kernel.IsRunning()
 	m["optional_proxy_source_active"] = optionalActive
 	m["proxy_device_limit_active"] = false

@@ -15,6 +15,12 @@ type Context struct {
 	Content  *session.Content
 }
 
+func (ctx *Context) SetLibraryIPs(domain string, ips []net.IP) {
+	if ob := ctx.Outbound; ob != nil && ob.Target.IsValid() && ob.Target.Address.Family().IsDomain() && ob.Target.Address.Domain() == domain {
+		ob.LibraryIPs = ips
+	}
+}
+
 // GetInboundTag implements routing.Context.
 func (ctx *Context) GetInboundTag() string {
 	if ctx.Inbound == nil {

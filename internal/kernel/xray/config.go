@@ -698,6 +698,29 @@ func buildRouting(rules []model.RouteRule, customRouteRules []model.CustomRouteR
 }
 
 func compilePanelRouteRule(rule model.RouteRule) []M {
+	if m := rule.Shared; m != nil {
+		var domains []string
+		for _, s := range m.Full {
+			domains = append(domains, "full:"+s)
+		}
+		for _, s := range m.Suffix {
+			domains = append(domains, "domain:"+s)
+		}
+		for _, s := range m.Keyword {
+			domains = append(domains, "keyword:"+s)
+		}
+		for _, s := range m.Regex {
+			domains = append(domains, "regexp:"+s)
+		}
+		var rules []M
+		if len(domains) > 0 {
+			rules = append(rules, M{"type": "field", "domain": domains, "outboundTag": rule.Action})
+		}
+		if len(m.CIDR) > 0 {
+			rules = append(rules, M{"type": "field", "ip": m.CIDR, "outboundTag": rule.Action, "ruleTag": fmt.Sprintf("otter/library-ip/%d", rule.ID)})
+		}
+		return rules
+	}
 	if len(rule.Match) == 0 {
 		return nil
 	}

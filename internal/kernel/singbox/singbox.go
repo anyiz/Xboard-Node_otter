@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"sync"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/nlog"
+	"github.com/cedar2025/xboard-node/internal/routelib"
 )
 
 // drainTimeout is how long stop() waits for in-flight connections to finish
@@ -86,8 +88,16 @@ func (s *SingBox) Protocols() []string {
 }
 
 func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+	prepared, err := routelib.Prepare(s.cfg.ConfigDir, nodeConfig)
+	if err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.startPrepared(prepared, users, tls)
+}
+
+func (s *SingBox) startPrepared(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 
 	cfgMap := buildConfig(s.cfg, nodeConfig, users, tls)
 	data, err := json.Marshal(cfgMap)
@@ -104,6 +114,11 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	if err != nil {
 		cancel()
 		return fmt.Errorf("parse sing-box options: %w", err)
+	}
+
+	if err := addPanelSets(opts.Route, nodeConfig.Routes); err != nil {
+		cancel()
+		return err
 	}
 
 	// Save old state before creating the new instance.
@@ -186,11 +201,27 @@ func recycleOldBox(oldBox *box.Box, oldCancel context.CancelFunc, oldCtx context
 // Routes, outbounds, and the connTracker stay alive so in-flight connections
 // continue to be tracked correctly.
 func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+	prepared, err := routelib.Prepare(s.cfg.ConfigDir, nodeConfig)
+	if err != nil {
+		return err
+	}
+	nodeConfig = prepared
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if s.box == nil {
 		return fmt.Errorf("not running")
+	}
+
+	routeOnly := false
+	if s.nodeConfig != nil {
+		previous := *s.nodeConfig
+		previous.Routes, previous.RouteLibrary = nodeConfig.Routes, nodeConfig.RouteLibrary
+		routeOnly = reflect.DeepEqual(&previous, nodeConfig) && reflect.DeepEqual(s.tls, tls)
+		routesChanged := !reflect.DeepEqual(s.nodeConfig.Routes, nodeConfig.Routes) || !reflect.DeepEqual(s.nodeConfig.RouteLibrary, nodeConfig.RouteLibrary)
+		if routesChanged && !routeOnly && (nodeConfig.RouteLibrary != nil || s.nodeConfig.RouteLibrary != nil) {
+			return s.startPrepared(nodeConfig, users, tls)
+		}
 	}
 
 	cfgMap := buildConfig(s.cfg, nodeConfig, users, tls)
@@ -214,11 +245,22 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 		return fmt.Errorf("router not available")
 	}
 
-	// Update routing rules
+	if err := addPanelSets(opts.Route, nodeConfig.Routes); err != nil {
+		return err
+	}
+	if routeOnly && !reflect.DeepEqual(s.users, users) {
+		if err := s.reloadInboundsLocked(users); err != nil {
+			return err
+		}
+		s.users = users
+	}
 	if err := router.UpdateRules(opts.Route.Rules, opts.Route.RuleSet); err != nil {
-		nlog.Core().Debug("routing reload failed", "error", err)
-	} else {
-		nlog.Core().Debug("sing-box routing reloaded")
+		return fmt.Errorf("reload sing-box routes: %w", err)
+	}
+	// A panel route edit must not tear down the listener or existing sessions.
+	if routeOnly {
+		s.nodeConfig = nodeConfig
+		return nil
 	}
 
 	nopFactory := singLog.NewNOPFactory()
@@ -500,7 +542,11 @@ func (s *SingBox) UpdateUsers(users []model.UserSpec) (added, removed int, err e
 // reloadInboundsLocked hot-swaps inbound users using UpdatableInbound.
 // Must be called with s.mu held.
 func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
-	cfgMap := buildConfig(s.cfg, s.nodeConfig, users, s.tls)
+	// Only inbounds are consumed here. Large DAT-derived route lists do not
+	// need to be serialized and parsed for credential updates.
+	n := *s.nodeConfig
+	n.Routes = nil
+	cfgMap := buildConfig(s.cfg, &n, users, s.tls)
 	data, err := json.Marshal(cfgMap)
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)

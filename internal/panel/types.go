@@ -91,9 +91,10 @@ type MachineBaseConfig struct {
 
 // NodeConfig is the response from GET /api/v1/server/UniProxy/config
 type NodeConfig struct {
-	StrictDeviceLeases  bool `json:"strict_device_leases"`
-	OptionalProxySource bool `json:"optional_proxy_source"`
-	ProxyDeviceLimit    bool `json:"proxy_device_limit"`
+	RouteLibrary        *RouteLibrary `json:"route_library,omitempty"`
+	StrictDeviceLeases  bool          `json:"strict_device_leases"`
+	OptionalProxySource bool          `json:"optional_proxy_source"`
+	ProxyDeviceLimit    bool          `json:"proxy_device_limit"`
 	// NodeID is populated in machine-mode WS events for routing.
 	NodeID          int                    `json:"node_id,omitempty"`
 	Protocol        string                 `json:"protocol"`
@@ -238,6 +239,13 @@ type RouteRule struct {
 	Match       []string `json:"match"`
 	Action      string   `json:"action"`
 	ActionValue string   `json:"action_value,omitempty"`
+}
+
+type RouteLibrary struct {
+	Version        string `json:"version"`
+	ManifestURL    string `json:"manifest_url"`
+	ManifestSHA256 string `json:"manifest_sha256"`
+	Revision       string `json:"revision"`
 }
 
 type CustomRouteRule struct {

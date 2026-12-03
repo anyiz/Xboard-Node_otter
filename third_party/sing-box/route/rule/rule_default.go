@@ -12,6 +12,13 @@ import (
 	"github.com/sagernet/sing/service"
 )
 
+type pendingSetsKey struct{}
+
+// WithRuleSets binds a replacement generation without changing the live router.
+func WithRuleSets(ctx context.Context, sets map[string]adapter.RuleSet) context.Context {
+	return context.WithValue(ctx, pendingSetsKey{}, sets)
+}
+
 func NewRule(ctx context.Context, logger log.ContextLogger, options option.Rule, checkOutbound bool) (adapter.Rule, error) {
 	switch options.Type {
 	case "", C.RuleTypeDefault:
@@ -285,6 +292,7 @@ func NewDefaultRule(ctx context.Context, logger log.ContextLogger, options optio
 			matchSource = true
 		}
 		item := NewRuleSetItem(router, options.RuleSet, matchSource, false)
+		item.pending, _ = ctx.Value(pendingSetsKey{}).(map[string]adapter.RuleSet)
 		rule.items = append(rule.items, item)
 		rule.allItems = append(rule.allItems, item)
 	}

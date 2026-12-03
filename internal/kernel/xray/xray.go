@@ -37,6 +37,10 @@ import (
 	"github.com/cedar2025/xboard-node/internal/kernel/geodata"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/nlog"
+	"github.com/cedar2025/xboard-node/internal/routelib"
+	coreRouter "github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/infra/conf"
 )
 
 const (
@@ -118,6 +122,14 @@ func (x *Xray) Protocols() []string {
 //	Phase 4 – Swap:       store new, extract old     (brief kernel lock)
 //	Phase 5 – RecycleOld: close old in background    (non-blocking)
 func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+	prepared, err := routelib.Prepare(x.cfg.ConfigDir, nodeConfig)
+	if err != nil {
+		return err
+	}
+	return x.startPrepared(prepared, users, tls)
+}
+
+func (x *Xray) startPrepared(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	if x.cfg.DevicePolicyMode == "compatible" {
 		if err := internet.SetCompatibleProxy(nodeConfig.ServerPort, x.cfg.TrustedProxies); err != nil {
 			return err
@@ -208,6 +220,11 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 // instance restart for most transport/TLS settings, it triggers a full restart
 // if any kernel-affecting fields (hash mismatch) have changed.
 func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+	prepared, err := routelib.Prepare(x.cfg.ConfigDir, nodeConfig)
+	if err != nil {
+		return err
+	}
+	nodeConfig = prepared
 	x.updateDispatcherUsers(users)
 	x.updateBandwidthLimits(users)
 
@@ -220,6 +237,37 @@ func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ke
 		x.mu.Unlock()
 		nlog.Core().Debug("xray: limits updated, kernel configuration unchanged")
 		return nil
+	}
+	if x.nodeConfig != nil && x.instance != nil && (x.nodeConfig.RouteLibrary != nil || nodeConfig.RouteLibrary != nil) && tlsEqual(x.tls, tls) {
+		prev := *x.nodeConfig
+		prev.Routes, prev.RouteLibrary = nodeConfig.Routes, nodeConfig.RouteLibrary
+		if kernel.ComputeHash(&prev, x.users) == newHash {
+			route, ok := x.instance.GetFeature(routing.RouterType()).(*coreRouter.Router)
+			if !ok {
+				x.mu.Unlock()
+				return fmt.Errorf("Xray router unavailable")
+			}
+			cfg := buildConfig(x.cfg, nodeConfig, users, tls)
+			b, err := json.Marshal(cfg["routing"])
+			var raw conf.RouterConfig
+			if err == nil {
+				err = json.Unmarshal(b, &raw)
+			}
+			if err == nil {
+				var pb *coreRouter.Config
+				pb, err = raw.Build()
+				if err == nil {
+					err = route.ReplaceRules(pb)
+				}
+			}
+			if err == nil {
+				x.nodeConfig = nodeConfig
+				x.lastKernelHash = newHash
+				x.users = users
+			}
+			x.mu.Unlock()
+			return err
+		}
 	}
 	if x.nodeConfig != nil && x.nodeConfig.OptionalProxySource != nodeConfig.OptionalProxySource && tlsEqual(x.tls, tls) {
 		previous := *x.nodeConfig
@@ -242,7 +290,7 @@ func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ke
 	x.mu.Unlock()
 
 	nlog.Core().Info("xray: configuration changed, performing full restart")
-	return x.Start(nodeConfig, users, tls)
+	return x.startPrepared(nodeConfig, users, tls)
 }
 
 // Stop gracefully shuts down the kernel, draining active connections first.
@@ -677,6 +725,9 @@ func hexEncode(dst, src []byte) {
 
 // ensureGeoData downloads geo databases when routes reference geoip/geosite.
 func (x *Xray) ensureGeoData(nc *model.NodeSpec) {
+	if nc.RouteLibrary != nil {
+		return
+	}
 	needIP, needSite := kernel.NeedsGeoIP(nc.Routes), kernel.NeedsGeoSite(nc.Routes)
 	if !needIP && !needSite {
 		return

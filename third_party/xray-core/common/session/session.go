@@ -65,6 +65,8 @@ type Inbound struct {
 
 // Outbound is the metadata of an outbound connection.
 type Outbound struct {
+	// LibraryIPs are the answers checked by a panel destination-IP rule.
+	LibraryIPs []net.IP
 	// Target address of the outbound connection.
 	OriginalTarget net.Destination
 	Target         net.Destination

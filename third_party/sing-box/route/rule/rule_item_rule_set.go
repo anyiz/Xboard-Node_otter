@@ -13,6 +13,7 @@ var _ RuleItem = (*RuleSetItem)(nil)
 
 type RuleSetItem struct {
 	router            adapter.Router
+	pending           map[string]adapter.RuleSet
 	tagList           []string
 	setList           []adapter.RuleSet
 	ipCidrMatchSource bool
@@ -30,13 +31,17 @@ func NewRuleSetItem(router adapter.Router, tagList []string, ipCIDRMatchSource b
 
 func (r *RuleSetItem) Start() error {
 	for _, tag := range r.tagList {
-		ruleSet, loaded := r.router.RuleSet(tag)
+		ruleSet, loaded := r.pending[tag]
+		if r.pending == nil {
+			ruleSet, loaded = r.router.RuleSet(tag)
+		}
 		if !loaded {
 			return E.New("rule-set not found: ", tag)
 		}
 		ruleSet.IncRef()
 		r.setList = append(r.setList, ruleSet)
 	}
+	r.pending = nil
 	return nil
 }
 

@@ -2,10 +2,12 @@ package router
 
 import (
 	"context"
+	"strings"
 	"sync"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
@@ -198,6 +200,24 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 	return nil
 }
 
+// ReplaceRules compiles an entire candidate before publishing it to live sessions.
+func (r *Router) ReplaceRules(config *Config) error {
+	next := new(Router)
+	if err := next.Init(r.ctx, config, r.dns, r.ohm, r.dispatcher); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	old := r.rules
+	r.rules, r.balancers, r.domainStrategy = next.rules, next.balancers, next.domainStrategy
+	r.mu.Unlock()
+	for _, rule := range old {
+		if rule.Webhook != nil {
+			rule.Webhook.Close()
+		}
+	}
+	return nil
+}
+
 func (r *Router) RuleExists(tag string) bool {
 	if tag != "" {
 		for _, rule := range r.rules {
@@ -245,29 +265,49 @@ func (r *Router) ListRule() []routing.Route {
 }
 
 func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context, error) {
+	original := ctx
+	r.mu.Lock()
+	rules, strategy := r.rules, r.domainStrategy
+	r.mu.Unlock()
 	// SkipDNSResolve is set from DNS module.
 	// the DOH remote server maybe a domain name,
 	// this prevents cycle resolving dead loop
 	skipDNSResolve := ctx.GetSkipDNSResolve()
 
-	if r.domainStrategy == Config_IpOnDemand && !skipDNSResolve {
+	resolvable := strategy == Config_IpOnDemand && !skipDNSResolve
+	if resolvable {
 		ctx = routing_dns.ContextWithDNSClient(ctx, r.dns)
 	}
 
-	for _, rule := range r.rules {
+	for _, rule := range rules {
+		if strings.HasPrefix(rule.RuleTag, "otter/library-ip/") && !skipDNSResolve && ctx.GetTargetDomain() != "" {
+			if !resolvable && len(ctx.GetTargetIPs()) == 0 {
+				ctx = routing_dns.ContextWithDNSClient(ctx, r.dns)
+				resolvable = true
+			}
+			// Dispatcher falls back to the default outbound on routing errors.
+			// Select the block outbound explicitly when policy DNS fails.
+			ips := ctx.GetTargetIPs()
+			if len(ips) == 0 {
+				return &Rule{Tag: "block"}, ctx, nil
+			}
+			if target, ok := original.(interface{ SetLibraryIPs(string, []net.IP) }); ok {
+				target.SetLibraryIPs(ctx.GetTargetDomain(), ips)
+			}
+		}
 		if rule.Apply(ctx) {
 			return rule, ctx, nil
 		}
 	}
 
-	if r.domainStrategy != Config_IpIfNonMatch || len(ctx.GetTargetDomain()) == 0 || skipDNSResolve {
+	if strategy != Config_IpIfNonMatch || len(ctx.GetTargetDomain()) == 0 || skipDNSResolve {
 		return nil, ctx, common.ErrNoClue
 	}
 
 	ctx = routing_dns.ContextWithDNSClient(ctx, r.dns)
 
 	// Try applying rules again if we have IPs.
-	for _, rule := range r.rules {
+	for _, rule := range rules {
 		if rule.Apply(ctx) {
 			return rule, ctx, nil
 		}
