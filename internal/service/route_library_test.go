@@ -244,6 +244,92 @@ func TestRouteLibraryRealKernels(t *testing.T) {
 			defer restart.kernel.Stop()
 			check("192.0.2.88", false)
 			check("192.0.2.77", true)
+
+			sourceDat, err := os.ReadFile(filepath.Join(dir, m.Files["geosite"].Path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			additional, err := proto.Marshal(&r.GeoSiteList{Entry: []*r.GeoSite{{
+				CountryCode: "OTTER-PREFETCH-TEST",
+				Domain:      []*r.Domain{{Type: r.Domain_Domain, Value: "new-route.test"}},
+			}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			nextDat := append(sourceDat, additional...)
+			nextManifest := m
+			nextManifest.Version = "prefetch"
+			nextManifest.Files = map[string]routelib.File{
+				"geoip":   m.Files["geoip"],
+				"geosite": {Path: "geosite.dat", SHA256: fmt.Sprintf("%x", sha256.Sum256(nextDat))},
+			}
+			nextManifest.Tags = map[string][]string{
+				"geoip":   m.Tags["geoip"],
+				"geosite": append(append([]string(nil), m.Tags["geosite"]...), "otter-prefetch-test"),
+			}
+			manifestBytes, err := json.Marshal(nextManifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			started, unblock := make(chan struct{}, 1), make(chan struct{})
+			fileHandler := http.FileServer(http.Dir(dir))
+			slowServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch req.URL.Path {
+				case "/manifest.json":
+					w.Write(manifestBytes)
+				case "/geosite.dat":
+					w.Write(nextDat[:1])
+					w.(http.Flusher).Flush()
+					started <- struct{}{}
+					select {
+					case <-unblock:
+						w.Write(nextDat[1:])
+					case <-req.Context().Done():
+					}
+				default:
+					fileHandler.ServeHTTP(w, req)
+				}
+			}))
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer func() {
+				cancel()
+				slowServer.Close()
+			}()
+			restart.routeDownloads = make(chan routeDownloadResult)
+			next := updated
+			next.RouteLibrary = &panel.RouteLibrary{
+				Version: nextManifest.Version, ManifestURL: slowServer.URL + "/manifest.json",
+				ManifestSHA256: fmt.Sprintf("%x", sha256.Sum256(manifestBytes)), Revision: "revision-3",
+			}
+			next.Routes = []panel.RouteRule{{ID: 5, Action: "block", Match: []string{"geosite:otter-prefetch-test", "192.0.2.77"}}}
+			restart.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncConfig, Config: model.NodeSpecFromPanel(&next)})
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal("async route download did not start")
+			}
+			// Read the previous applied revision and pass requests through the old router
+			// while the new DAT response body is still blocked.
+			if actual := restart.buildMetrics(monitor.Status{})["route_library_revision"]; actual != "revision-2" {
+				t.Fatalf("premature applied revision: %v", actual)
+			}
+			check("192.0.2.88", false)
+			check("192.0.2.77", true)
+			close(unblock)
+			select {
+			case result := <-restart.routeDownloads:
+				if result.err != nil {
+					t.Fatal(result.err)
+				}
+				restart.finishRouteDownload(ctx, result)
+			case <-ctx.Done():
+				t.Fatal("download did not complete")
+			}
+			if actual := restart.buildMetrics(monitor.Status{})["route_library_revision"]; actual != "revision-3" {
+				t.Fatalf("verified route revision not applied: %v", actual)
+			}
+			check("192.0.2.88", true)
+			check("192.0.2.77", false)
 		})
 	}
 }

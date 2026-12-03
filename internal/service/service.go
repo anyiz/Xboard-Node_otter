@@ -26,6 +26,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/monitor"
 	"github.com/cedar2025/xboard-node/internal/nlog"
+	"github.com/cedar2025/xboard-node/internal/panel"
 	"github.com/cedar2025/xboard-node/internal/tracker"
 )
 
@@ -80,6 +81,9 @@ type Service struct {
 	devicePolicyRevision string
 	routeError           string          // protected by metricsMu
 	routePending         *model.NodeSpec // main loop only
+	routeDownloads       chan routeDownloadResult
+	routeFetching        *routeDownload
+	routeReady           *panel.RouteLibrary
 }
 
 // pullResult carries the outcome of an async pullViaAPI back to the main goroutine.
@@ -186,6 +190,9 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 	defer s.cert.Stop()
 
+	s.routeDownloads = make(chan routeDownloadResult)
+	defer s.cancelRouteDownload()
+
 	// Handshake: get WS config + initial data in one call
 	if err := s.initialSetup(ctx); err != nil {
 		return fmt.Errorf("initial setup: %w", err)
@@ -245,6 +252,9 @@ func (s *Service) Run(ctx context.Context) error {
 
 		case result := <-s.pullResults:
 			s.applyPullResult(ctx, result)
+
+		case result := <-s.routeDownloads:
+			s.finishRouteDownload(ctx, result)
 
 		case <-wsDiscoveryTicker.C:
 			s.wsDiscovery(ctx)
@@ -327,6 +337,15 @@ func (s *Service) initialSetup(ctx context.Context) error {
 	}
 
 	s.applyRemoteOverrides(ctx, bootstrap.Config)
+	if bootstrap.Config.RouteLibrary != nil && s.routeDownloads != nil {
+		if !s.restoreRoutes(bootstrap.Config, bootstrap.Users) || s.lastConfigHash != computeConfigHash(bootstrap.Config) {
+			s.queueRouteDownload(ctx, bootstrap.Config)
+		} else {
+			s.routePending = nil
+		}
+		s.markMailboxReadyAndDrain(ctx)
+		return nil
+	}
 	if !s.startKernel(bootstrap.Config, bootstrap.Users) {
 		if !s.restoreRoutes(bootstrap.Config, bootstrap.Users) && bootstrap.Config.RouteLibrary != nil {
 			s.routePending = bootstrap.Config
@@ -788,6 +807,9 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 	}
 	prevUsers, prevHash := s.prepareUserState(users)
 	if !s.kernel.IsRunning() {
+		if s.deferRouteDownload(ctx) {
+			return
+		}
 		if !s.startKernel(s.lastConfig, users) {
 			s.restoreUserState(prevUsers, prevHash)
 		}
@@ -858,6 +880,9 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 		filtered := subtractUsers(s.lastUsers, deltaUsers)
 
 		if !s.kernel.IsRunning() {
+			if s.routePending != nil {
+				s.updateUserState(filtered)
+			}
 			return
 		}
 
@@ -937,6 +962,10 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 	if s.lastConfig == nil {
 		return
 	}
+	if s.deferRouteDownload(ctx) {
+		s.syncUsersOnCurrentRoutes()
+		return
+	}
 	// Keep the empty-user listener alive for strict-policy health acknowledgement.
 
 	// If config changed, delegate to kernel.Reload. The kernel implementation
@@ -957,13 +986,7 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 					}
 				}
 				nlog.Core().Warn("route update failed, retaining applied routes", "error", err)
-				if !reflect.DeepEqual(s.lastUsers, s.appliedState.Users) {
-					if _, _, e := s.kernel.UpdateUsers(s.lastUsers); e != nil {
-						s.restoreUserState(s.appliedState.Users, computeUserHash(s.appliedState.Users))
-					} else {
-						s.appliedState.Users = s.lastUsers
-					}
-				}
+				s.syncUsersOnCurrentRoutes()
 				return
 			}
 			nlog.Core().Warn(fmt.Sprintf("reload failed, restarting: %v", err))

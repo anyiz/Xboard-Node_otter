@@ -2,11 +2,13 @@ package routelib
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -19,41 +21,71 @@ import (
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/cedar2025/xboard-node/internal/panel"
 	r "github.com/xtls/xray-core/app/router"
 	"golang.org/x/sync/singleflight"
 	"google.golang.org/protobuf/proto"
 )
 
 var downloads singleflight.Group
-var httpClient = &http.Client{Timeout: 30 * time.Second}
 
-func verified(dir, location, digest string, limit int64) ([]byte, error) {
+const (
+	manifestTimeout = 30 * time.Second
+	assetTimeout    = 5 * time.Minute
+)
+
+var httpClient = &http.Client{Transport: &http.Transport{
+	Proxy:                 http.ProxyFromEnvironment,
+	DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ResponseHeaderTimeout: 25 * time.Second,
+	IdleConnTimeout:       90 * time.Second,
+	ForceAttemptHTTP2:     true,
+}}
+
+func verified(ctx context.Context, dir, location, digest string, limit int64, timeout time.Duration) ([]byte, error) {
 	sum, err := hex.DecodeString(digest)
 	if err != nil || len(sum) != sha256.Size {
 		return nil, fmt.Errorf("invalid SHA-256 digest")
 	}
 	filename := filepath.Join(dir, hex.EncodeToString(sum))
+	read := func(rd io.Reader) ([]byte, error) {
+		b, err := io.ReadAll(io.LimitReader(rd, limit+1))
+		if err != nil {
+			return nil, err
+		}
+		hash := sha256.Sum256(b)
+		if int64(len(b)) > limit || !bytes.Equal(hash[:], sum) {
+			return nil, fmt.Errorf("size or SHA-256 mismatch for %s", digest)
+		}
+		return b, nil
+	}
+	fromCache := func() ([]byte, error) {
+		f, err := os.Open(filename)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		return read(f)
+	}
+	if timeout == 0 {
+		return fromCache()
+	}
 	value, err, _ := downloads.Do(filename, func() (any, error) {
-		read := func(rd io.Reader) ([]byte, error) {
-			b, err := io.ReadAll(io.LimitReader(rd, limit+1))
-			if err != nil {
-				return nil, err
-			}
-			hash := sha256.Sum256(b)
-			if int64(len(b)) > limit || !bytes.Equal(hash[:], sum) {
-				return nil, fmt.Errorf("size or SHA-256 mismatch for %s", digest)
-			}
+		if b, err := fromCache(); err == nil {
 			return b, nil
 		}
-		if f, err := os.Open(filename); err == nil {
-			b, err := read(f)
-			f.Close()
-			if err == nil {
-				return b, nil
-			}
-		}
-		resp, err := httpClient.Get(location)
+		requestCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, location, nil)
 		if err != nil {
+			return nil, err
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			if requestCtx.Err() != nil {
+				return nil, fmt.Errorf("rule library download: %w", requestCtx.Err())
+			}
 			return nil, fmt.Errorf("rule library download failed")
 		}
 		defer resp.Body.Close()
@@ -62,6 +94,9 @@ func verified(dir, location, digest string, limit int64) ([]byte, error) {
 		}
 		b, err := read(resp.Body)
 		if err != nil {
+			if requestCtx.Err() != nil {
+				return nil, fmt.Errorf("rule library download: %w", requestCtx.Err())
+			}
 			return nil, err
 		}
 		if err := os.MkdirAll(dir, 0750); err != nil {
@@ -91,42 +126,70 @@ func verified(dir, location, digest string, limit int64) ([]byte, error) {
 	return value.([]byte), nil
 }
 
-// Prepare builds a private candidate without mutating the control-plane snapshot.
-func Prepare(base string, n *model.NodeSpec) (*model.NodeSpec, error) {
-	ref := n.RouteLibrary
-	if ref == nil {
-		return n, nil
-	}
+func loadAssets(ctx context.Context, base string, ref *panel.RouteLibrary, cachedOnly bool) (Manifest, map[string][]byte, error) {
+	var m Manifest
 	if base == "" {
-		return nil, fmt.Errorf("missing route library cache directory")
+		return m, nil, fmt.Errorf("missing route library cache directory")
 	}
 	u, err := url.Parse(ref.ManifestURL)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil || ref.Version == "" || ref.Revision == "" {
-		return nil, fmt.Errorf("invalid route_library descriptor")
+		return m, nil, fmt.Errorf("invalid route_library descriptor")
 	}
 	dir := filepath.Join(base, "route-library")
-	manifest, err := verified(dir, u.String(), ref.ManifestSHA256, 4<<20)
-	if err != nil {
-		return nil, err
+	manifestBudget, assetBudget := manifestTimeout, assetTimeout
+	if cachedOnly {
+		manifestBudget, assetBudget = 0, 0
 	}
-	var m Manifest
+	manifest, err := verified(ctx, dir, u.String(), ref.ManifestSHA256, 4<<20, manifestBudget)
+	if err != nil {
+		return m, nil, fmt.Errorf("manifest: %w", err)
+	}
 	if err = json.Unmarshal(manifest, &m); err != nil {
-		return nil, err
+		return m, nil, err
 	}
 	if m.Version != ref.Version {
-		return nil, fmt.Errorf("route library version mismatch")
+		return m, nil, fmt.Errorf("route library version mismatch")
 	}
-	index := map[string]map[string][]byte{}
+	files := make(map[string][]byte, 2)
 	for _, kind := range []string{"geosite", "geoip"} {
 		file := m.Files[kind]
 		rel, err := url.Parse(file.Path)
 		if err != nil || rel.IsAbs() || rel.Host != "" || rel.RawQuery != "" || rel.Fragment != "" || rel.Path == "" || path.Clean(rel.Path) != rel.Path || strings.HasPrefix(rel.Path, "/") || strings.HasPrefix(rel.Path, "..") || strings.Contains(rel.Path, "\\") {
-			return nil, fmt.Errorf("invalid manifest %s path", kind)
+			return m, nil, fmt.Errorf("invalid manifest %s path", kind)
 		}
-		b, err := verified(dir, u.ResolveReference(rel).String(), file.SHA256, 96<<20)
+		b, err := verified(ctx, dir, u.ResolveReference(rel).String(), file.SHA256, 96<<20, assetBudget)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", kind, err)
+			return m, nil, fmt.Errorf("%s: %w", kind, err)
 		}
+		files[kind] = b
+	}
+	return m, files, nil
+}
+
+// Prefetch verifies and caches the files without changing the running rules.
+func Prefetch(ctx context.Context, base string, ref *panel.RouteLibrary) error {
+	_, _, err := loadAssets(ctx, base, ref, false)
+	return err
+}
+
+// CheckCached validates the last applied snapshot without attempting a download.
+func CheckCached(base string, ref *panel.RouteLibrary) error {
+	_, _, err := loadAssets(context.Background(), base, ref, true)
+	return err
+}
+
+// Prepare builds a private candidate without mutating the control-plane snapshot.
+func Prepare(base string, n *model.NodeSpec) (*model.NodeSpec, error) {
+	if n.RouteLibrary == nil {
+		return n, nil
+	}
+	m, files, err := loadAssets(context.Background(), base, n.RouteLibrary, false)
+	if err != nil {
+		return nil, err
+	}
+	index := map[string]map[string][]byte{}
+	for _, kind := range []string{"geosite", "geoip"} {
+		b := files[kind]
 		index[kind], err = Index(b)
 		if err != nil {
 			return nil, err

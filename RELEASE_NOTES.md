@@ -1,9 +1,9 @@
-# Xboard-Node Otter v1.13-otter.10
+# Xboard-Node Otter v1.13-otter.11
 
-Xray and sing-box now apply the same panel-managed routing library. Both kernels verify the manifest and original GeoSite and GeoIP DAT files by SHA-256.
+This release fixes shared-route updates on slow connections, including `geosite: context deadline exceeded` while reading a DAT file.
 
-- Ordered block and direct routes can combine geographic tags, GeoSite attribute filters, domains, IP addresses and CIDRs. Domain conditions are checked first. Destination IP conditions match any resolved address.
-- Nodes report the applied library version, revision and errors to the panel. If an update fails, the running node keeps its last working routes. Verified assets and the saved route configuration also support offline recovery.
-- The source includes the route-library packaging command and integration tests that exercise both embedded kernels. Older panels can use the built-in sing-box CN block lists.
+- GeoSite and GeoIP downloads each have up to five minutes. The manifest retains its 30-second limit.
+- The node fetches new assets in the background. Existing routes keep serving traffic while downloads are in progress or fail.
+- Xray and sing-box switch to the requested revision after verifying the manifest and both DAT files by SHA-256. The last applied snapshot can be restored from verified local files on restart.
 
-Linux amd64 and arm64 assets include the node, xbctl, install.sh and SHA256SUMS. Use --version v1.13-otter.10 with the installer to select this release.
+Linux amd64 and arm64 assets include the node, xbctl, install.sh and SHA256SUMS. Use `--version v1.13-otter.11` with the installer to select this release.
