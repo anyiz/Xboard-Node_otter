@@ -122,7 +122,7 @@ func (x *Xray) Protocols() []string {
 //	Phase 4 – Swap:       store new, extract old     (brief kernel lock)
 //	Phase 5 – RecycleOld: close old in background    (non-blocking)
 func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
-	prepared, err := routelib.Prepare(x.cfg.ConfigDir, nodeConfig)
+	prepared, err := routelib.Prepare(x.cfg, nodeConfig)
 	if err != nil {
 		return err
 	}
@@ -220,7 +220,7 @@ func (x *Xray) startPrepared(nodeConfig *model.NodeSpec, users []model.UserSpec,
 // instance restart for most transport/TLS settings, it triggers a full restart
 // if any kernel-affecting fields (hash mismatch) have changed.
 func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
-	prepared, err := routelib.Prepare(x.cfg.ConfigDir, nodeConfig)
+	prepared, err := routelib.Prepare(x.cfg, nodeConfig)
 	if err != nil {
 		return err
 	}

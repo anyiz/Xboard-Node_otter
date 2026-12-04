@@ -88,7 +88,7 @@ func (s *SingBox) Protocols() []string {
 }
 
 func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
-	prepared, err := routelib.Prepare(s.cfg.ConfigDir, nodeConfig)
+	prepared, err := routelib.Prepare(s.cfg, nodeConfig)
 	if err != nil {
 		return err
 	}
@@ -201,7 +201,7 @@ func recycleOldBox(oldBox *box.Box, oldCancel context.CancelFunc, oldCtx context
 // Routes, outbounds, and the connTracker stay alive so in-flight connections
 // continue to be tracked correctly.
 func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
-	prepared, err := routelib.Prepare(s.cfg.ConfigDir, nodeConfig)
+	prepared, err := routelib.Prepare(s.cfg, nodeConfig)
 	if err != nil {
 		return err
 	}

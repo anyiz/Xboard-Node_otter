@@ -383,6 +383,16 @@ instances:
 	if len(instances) != 2 {
 		t.Fatalf("instances: got %d, want 2", len(instances))
 	}
+	childA := instances[1].ExpandMachineNode(11, "vless")
+	childB := instances[1].ExpandMachineNode(12, "vless")
+	for _, logical := range []*Config{instances[0], childA, childB} {
+		if logical.Kernel.RouteCacheDir != filepath.Dir(path) {
+			t.Fatalf("shared route root: %s", logical.Kernel.RouteCacheDir)
+		}
+	}
+	if childA.Kernel.ConfigDir == childB.Kernel.ConfigDir || childA.Kernel.ConfigDir == instances[0].Kernel.ConfigDir {
+		t.Fatal("per-node state directory collision")
+	}
 	if instances[0].Panel.Token != "token-a" {
 		t.Errorf("panel a token: got %q", instances[0].Panel.Token)
 	}

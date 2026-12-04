@@ -119,6 +119,8 @@ type WSConfig struct {
 }
 
 type KernelConfig struct {
+	// RouteCacheDir is shared by all logical nodes installed under one config root.
+	RouteCacheDir                 string   `yaml:"-" json:"-"`
 	DevicePolicyRevision          string   `yaml:"-"`
 	DevicePolicyMode              string   `yaml:"device_policy_mode"` // off, compatible, optional
 	IgnoreNodeOptionalProxySource bool     `yaml:"-"`
@@ -282,6 +284,7 @@ func (rc *RootConfig) setDefaultsFrom(baseDir string) {
 			instBase = filepath.Join(baseDir, rc.Instances[i].InstanceID)
 		}
 		rc.Instances[i].setDefaultsFrom(instBase)
+		rc.Instances[i].Kernel.RouteCacheDir = baseDir
 	}
 }
 
@@ -569,6 +572,7 @@ func (c *Config) inheritFrom(parent *Config) {
 }
 
 func (c *Config) setDefaultsFrom(baseDir string) {
+	c.Kernel.RouteCacheDir = baseDir
 	if c.Kernel.Type == "" {
 		c.Kernel.Type = "singbox"
 	}

@@ -84,6 +84,10 @@ type Service struct {
 	routeDownloads       chan routeDownloadResult
 	routeFetching        *routeDownload
 	routeReady           *panel.RouteLibrary
+	manualPrepared       *panel.RouteLibrary
+	manualFailed         *model.NodeSpec
+	routeUpdateID        string // protected by metricsMu
+	routeDownloading     bool   // protected by metricsMu
 }
 
 // pullResult carries the outcome of an async pullViaAPI back to the main goroutine.
@@ -330,13 +334,20 @@ func (s *Service) initialSetup(ctx context.Context) error {
 		"users", len(bootstrap.Users),
 	)
 
-	if len(bootstrap.Users) == 0 && s.cfg.Kernel.DevicePolicyRevision == "" {
+	manual := bootstrap.Config.RouteLibrary != nil && bootstrap.Config.RouteLibrary.Manual
+	waitForUsers := len(bootstrap.Users) == 0 && s.cfg.Kernel.DevicePolicyRevision == ""
+	if waitForUsers && !manual {
 		nlog.Core().Warn("no users, kernel will not start until users are available")
 		s.markMailboxReadyAndDrain(ctx)
 		return nil
 	}
 
 	s.applyRemoteOverrides(ctx, bootstrap.Config)
+	if manual {
+		s.applyChanges(ctx, true, false)
+		s.markMailboxReadyAndDrain(ctx)
+		return nil
+	}
 	if bootstrap.Config.RouteLibrary != nil && s.routeDownloads != nil {
 		if !s.restoreRoutes(bootstrap.Config, bootstrap.Users) || s.lastConfigHash != computeConfigHash(bootstrap.Config) {
 			s.queueRouteDownload(ctx, bootstrap.Config)
@@ -687,6 +698,11 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	configChanged := false
 
 	if result.certChanged {
+		if pending := s.routePending; pending != nil && pending.RouteLibrary != nil && pending.RouteLibrary.Manual && result.config == nil {
+			s.metricsMu.Lock()
+			s.lastConfig = pending
+			s.metricsMu.Unlock()
+		}
 		nlog.Core().Info("certificate renewed, kernel restart needed")
 		configChanged = true
 	}
@@ -773,7 +789,16 @@ func (s *Service) restoreUserState(users []model.UserSpec, hash string) {
 // startKernel starts (or restarts) the kernel with the given config/users and
 // records the successfully applied state. Returns false on error.
 func (s *Service) startKernel(nc *model.NodeSpec, users []model.UserSpec) bool {
+	// A credential-update fallback can restart the last-good legacy config during a manual rollout.
+	// Keep its file lookup offline under the currently requested policy.
+	if pending := s.routePending; pending != nil && pending.RouteLibrary != nil && pending.RouteLibrary.Manual && nc.RouteLibrary != nil && !nc.RouteLibrary.Manual {
+		next, ref := *nc, *nc.RouteLibrary
+		ref.Manual, ref.ManualUpdateID = true, ""
+		next.RouteLibrary = &ref
+		nc = &next
+	}
 	if err := s.kernel.Start(nc, users, s.cert.TLSCert()); err != nil {
+		s.markManualFailure(nc, err)
 		if nc.RouteLibrary != nil {
 			s.metricsMu.Lock()
 			s.routeError = err.Error()
@@ -971,7 +996,11 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 	// If config changed, delegate to kernel.Reload. The kernel implementation
 	// decides whether to hot-swap users, reconstruct inbounds, or restart itself.
 	if configChanged && s.kernel.IsRunning() {
+		if s.ackUnchangedManualRoutes() {
+			return
+		}
 		if err := s.kernel.Reload(s.lastConfig, s.lastUsers, s.cert.TLSCert()); err != nil {
+			s.markManualFailure(s.lastConfig, err)
 			last := s.appliedState.Config
 			if last != nil && (s.lastConfig.RouteLibrary != nil || last.RouteLibrary != nil || !reflect.DeepEqual(last.Routes, s.lastConfig.Routes)) {
 				s.routePending = s.lastConfig
@@ -1093,10 +1122,14 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 	wsClient := s.wsClient
 	revision := s.devicePolicyRevision
 	routeError := s.routeError
+	updateID, downloading := s.routeUpdateID, s.routeDownloading
 	s.metricsMu.RUnlock()
 
 	m := make(map[string]interface{})
-	m["route_library_capability"] = 1
+	m["route_library_capability"] = 2
+	if updateID != "" {
+		m["route_library_update_id"] = updateID
+	}
 	m["route_library_kernel"] = s.kernel.Name()
 	if s.kernel.Name() == "sing-box" {
 		m["route_library_kernel"] = "singbox"
@@ -1104,6 +1137,9 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 	m["route_library_version"], m["route_library_revision"], m["route_library_status"] = "", "", "unconfigured"
 	if appliedConfig != nil && appliedConfig.RouteLibrary != nil {
 		m["route_library_version"], m["route_library_revision"], m["route_library_status"] = appliedConfig.RouteLibrary.Version, appliedConfig.RouteLibrary.Revision, "applied"
+	}
+	if downloading && updateID != "" {
+		m["route_library_status"] = "downloading"
 	}
 	if routeError != "" {
 		m["route_library_status"], m["route_library_error"] = "error", routeError

@@ -242,6 +242,8 @@ type RouteRule struct {
 }
 
 type RouteLibrary struct {
+	Manual         bool   `json:"manual,omitempty"`
+	ManualUpdateID string `json:"manual_update_id,omitempty"`
 	Version        string `json:"version"`
 	ManifestURL    string `json:"manifest_url"`
 	ManifestSHA256 string `json:"manifest_sha256"`

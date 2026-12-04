@@ -30,6 +30,73 @@ func sameLibraryFiles(a, b *panel.RouteLibrary) bool {
 		a.ManifestSHA256 == b.ManifestSHA256 && a.ManifestURL == b.ManifestURL
 }
 
+func sameDownload(a, b *panel.RouteLibrary) bool {
+	return sameLibraryFiles(a, b) && a.Manual == b.Manual && a.ManualUpdateID == b.ManualUpdateID
+}
+
+func (s *Service) setManualStatus(id string, downloading bool, failure string) {
+	s.metricsMu.Lock()
+	defer s.metricsMu.Unlock()
+	s.routeUpdateID = id
+	s.routeDownloading = downloading
+	s.routeError = failure
+}
+
+func (s *Service) markManualFailure(n *model.NodeSpec, err error) {
+	if n.RouteLibrary == nil || !n.RouteLibrary.Manual {
+		return
+	}
+	s.manualFailed = n
+	s.setManualStatus(n.RouteLibrary.ManualUpdateID, false, err.Error())
+}
+
+// Apply compatible listener changes with the last accepted routes while files are unavailable.
+func (s *Service) holdManualRoutes(request *model.NodeSpec) {
+	s.routePending = request
+	applied := s.appliedState.Config
+	if applied == nil {
+		return
+	}
+	// Protocol, transport, TLS, outbounds and routes may depend on one another.
+	// Preserve the working listener configuration until the complete candidate is ready.
+	next := *applied
+	next.OptionalProxySource = request.OptionalProxySource
+	next.KernelLogLevel = request.KernelLogLevel
+	if !reflect.DeepEqual(&next, applied) && s.kernel.IsRunning() {
+		if next.RouteLibrary != nil && !next.RouteLibrary.Manual {
+			local := *next.RouteLibrary
+			local.Manual = true
+			local.ManualUpdateID = ""
+			next.RouteLibrary = &local
+		}
+		if err := s.kernel.Reload(&next, s.lastUsers, s.cert.TLSCert()); err == nil {
+			s.recordRoutes(&next, s.lastUsers)
+			applied = &next
+		} else {
+			nlog.Core().Warn("cannot apply config with previous routes", "error", err)
+		}
+	}
+	s.metricsMu.Lock()
+	s.lastConfig = applied
+	s.metricsMu.Unlock()
+	s.lastConfigHash = computeConfigHash(applied)
+}
+
+// Authorization metadata alone does not change a running listener or rule table.
+func (s *Service) ackUnchangedManualRoutes() bool {
+	n, old := s.lastConfig, s.appliedState.Config
+	if n.RouteLibrary == nil || !n.RouteLibrary.Manual || old == nil || !sameLibraryFiles(n.RouteLibrary, old.RouteLibrary) || n.RouteLibrary.Revision != old.RouteLibrary.Revision || !reflect.DeepEqual(s.lastUsers, s.appliedState.Users) {
+		return false
+	}
+	copy := *n
+	copy.RouteLibrary = old.RouteLibrary
+	if !reflect.DeepEqual(&copy, old) {
+		return false
+	}
+	s.recordRoutes(n, s.lastUsers)
+	return true
+}
+
 func (s *Service) cancelRouteDownload() {
 	if s.routeFetching != nil {
 		s.routeFetching.cancel()
@@ -38,10 +105,44 @@ func (s *Service) cancelRouteDownload() {
 }
 
 func (s *Service) deferRouteDownload(ctx context.Context) bool {
+	ref := s.lastConfig.RouteLibrary
+	if ref != nil && ref.Manual {
+		request := s.lastConfig
+		waitForUsers := len(s.lastUsers) == 0 && s.cfg.Kernel.DevicePolicyRevision == ""
+		// REST may supply config and users together; a WS bootstrap can deliver them separately.
+		if !waitForUsers && !s.kernel.IsRunning() && s.appliedState.Config == nil && s.restoreRoutes(request, s.lastUsers) {
+			s.metricsMu.Lock()
+			s.lastConfig = request
+			s.metricsMu.Unlock()
+		}
+		if s.manualFailed != nil && reflect.DeepEqual(s.manualFailed.RouteLibrary, ref) && reflect.DeepEqual(s.manualFailed.Routes, request.Routes) && ref.ManualUpdateID != "" {
+			s.holdManualRoutes(request)
+			return true
+		}
+		s.manualFailed = nil
+		if sameDownload(ref, s.manualPrepared) {
+			s.cancelRouteDownload()
+			if !s.kernel.IsRunning() && waitForUsers {
+				s.routePending = request
+				s.setManualStatus(ref.ManualUpdateID, false, "route library verified; waiting for initial users to start the kernel")
+				return true
+			}
+			return false
+		}
+		if s.routeDownloads == nil {
+			s.routeDownloads = make(chan routeDownloadResult)
+		}
+		s.queueRouteDownload(ctx, request)
+		return true
+	}
+	s.manualPrepared = nil
+	s.manualFailed = nil
+	if s.routeUpdateID != "" || s.routeDownloading {
+		s.setManualStatus("", false, "")
+	}
 	if s.routeDownloads == nil {
 		return false
 	}
-	ref := s.lastConfig.RouteLibrary
 	if ref != nil && !sameLibraryFiles(ref, s.routeReady) {
 		s.queueRouteDownload(ctx, s.lastConfig)
 		return true
@@ -51,23 +152,33 @@ func (s *Service) deferRouteDownload(ctx context.Context) bool {
 }
 
 func (s *Service) queueRouteDownload(ctx context.Context, request *model.NodeSpec) {
+	if request.RouteLibrary.Manual && s.routePending == nil && s.appliedState.Config != nil && s.appliedState.Config.RouteLibrary == nil && s.cfg.Kernel.ConfigDir != "" {
+		if err := s.saveRoutes(s.appliedState.Config); err != nil {
+			nlog.Core().Warn("cannot persist prior routes", "error", err)
+		}
+	}
 	s.routePending = request
-	if applied := s.appliedState.Config; applied != nil {
+	if request.RouteLibrary.Manual {
+		s.holdManualRoutes(request)
+	} else if applied := s.appliedState.Config; applied != nil {
 		s.metricsMu.Lock()
 		s.lastConfig = applied
 		s.metricsMu.Unlock()
 		s.lastConfigHash = computeConfigHash(applied)
 	}
-	if s.routeFetching != nil && sameLibraryFiles(request.RouteLibrary, &s.routeFetching.ref) {
+	if s.routeFetching != nil && sameDownload(request.RouteLibrary, &s.routeFetching.ref) {
 		return
 	}
 	s.cancelRouteDownload()
+	if request.RouteLibrary.Manual {
+		s.setManualStatus(request.RouteLibrary.ManualUpdateID, request.RouteLibrary.ManualUpdateID != "", "")
+	}
 	downloadCtx, cancel := context.WithCancel(ctx)
 	job := &routeDownload{ref: *request.RouteLibrary, cancel: cancel}
 	s.routeFetching = job
-	dir := s.cfg.Kernel.ConfigDir
+	cfg := s.cfg.Kernel
 	go func() {
-		err := routelib.Prefetch(downloadCtx, dir, &job.ref)
+		err := routelib.Prefetch(downloadCtx, cfg, &job.ref)
 		select {
 		case s.routeDownloads <- routeDownloadResult{job: job, err: err}:
 		case <-downloadCtx.Done():
@@ -80,15 +191,22 @@ func (s *Service) finishRouteDownload(ctx context.Context, result routeDownloadR
 		return
 	}
 	s.cancelRouteDownload()
-	if s.routePending == nil || !sameLibraryFiles(&result.job.ref, s.routePending.RouteLibrary) {
+	if s.routePending == nil || !sameDownload(&result.job.ref, s.routePending.RouteLibrary) {
 		return
 	}
 	if result.err != nil {
-		s.metricsMu.Lock()
-		s.routeError = result.err.Error()
-		s.metricsMu.Unlock()
+		if result.job.ref.Manual {
+			s.markManualFailure(s.routePending, result.err)
+		} else {
+			s.metricsMu.Lock()
+			s.routeError = result.err.Error()
+			s.metricsMu.Unlock()
+		}
 		nlog.Core().Warn("route library download failed", "error", result.err)
 		return
+	}
+	if result.job.ref.Manual {
+		s.manualPrepared = &result.job.ref
 	}
 	s.routeReady = &result.job.ref
 	s.metricsMu.Lock()
@@ -115,6 +233,7 @@ type savedRoutes struct {
 
 func (s *Service) rejectRouteConfig(n *model.NodeSpec, err error) {
 	s.cancelRouteDownload()
+	s.markManualFailure(n, err)
 	s.routePending = nil
 	s.metricsMu.Lock()
 	defer s.metricsMu.Unlock()
@@ -135,6 +254,11 @@ func (s *Service) recordRoutes(n *model.NodeSpec, users []model.UserSpec) {
 	s.appliedState.Config, s.appliedState.Users = n, users
 	if s.routePending == nil || s.routePending == n {
 		s.routeError = ""
+		s.routeDownloading = false
+		s.routeUpdateID = ""
+		if n.RouteLibrary != nil && n.RouteLibrary.Manual {
+			s.routeUpdateID = n.RouteLibrary.ManualUpdateID
+		}
 		s.routePending = nil
 	}
 	s.metricsMu.Unlock()
@@ -158,7 +282,13 @@ func (s *Service) saveRoutes(n *model.NodeSpec) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	data, err := json.Marshal(savedRoutes{n.Routes, n.RouteLibrary})
+	ref := n.RouteLibrary
+	if ref != nil && ref.ManualUpdateID != "" {
+		snapshot := *ref
+		snapshot.ManualUpdateID = ""
+		ref = &snapshot
+	}
+	data, err := json.Marshal(savedRoutes{n.Routes, ref})
 	if err == nil {
 		err = json.NewEncoder(f).Encode(routeSnapshot{Body: data, SHA256: fmt.Sprintf("%x", sha256.Sum256(data))})
 	}
@@ -189,7 +319,11 @@ func (s *Service) restoreRoutes(request *model.NodeSpec, users []model.UserSpec)
 	if json.Unmarshal(b, &envelope) != nil || fmt.Sprintf("%x", sha256.Sum256(envelope.Body)) != envelope.SHA256 || json.Unmarshal(envelope.Body, &saved) != nil {
 		return false
 	}
-	if saved.Library != nil && routelib.CheckCached(s.cfg.Kernel.ConfigDir, saved.Library) != nil {
+	if saved.Library != nil && request.RouteLibrary.Manual {
+		saved.Library.Manual = true
+		saved.Library.ManualUpdateID = ""
+	}
+	if saved.Library != nil && routelib.CheckCached(s.cfg.Kernel, saved.Library) != nil {
 		return false
 	}
 	next := *request

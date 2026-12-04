@@ -290,7 +290,7 @@ func TestRouteLibraryRealKernels(t *testing.T) {
 					fileHandler.ServeHTTP(w, req)
 				}
 			}))
-			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer func() {
 				cancel()
 				slowServer.Close()
@@ -330,6 +330,38 @@ func TestRouteLibraryRealKernels(t *testing.T) {
 			}
 			check("192.0.2.88", true)
 			check("192.0.2.77", false)
+			// Switch the same running sockets to a cached manual revision.
+			manual := *next.RouteLibrary
+			manual.Manual, manual.ManualUpdateID, manual.Revision = true, uuid.NewString(), "revision-4"
+			next.RouteLibrary = &manual
+			next.Routes = []panel.RouteRule{{ID: 6, Action: "block", Match: []string{"geosite:otter-prefetch-test", "192.0.2.99"}}}
+			restart.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncConfig, Config: model.NodeSpecFromPanel(&next)})
+			select {
+			case result := <-restart.routeDownloads:
+				restart.finishRouteDownload(ctx, result)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			check("192.0.2.77", true)
+			check("192.0.2.99", false)
+			invalid := manual
+			invalid.Revision = "revision-5"
+			invalid.ManualUpdateID = uuid.NewString()
+			next.RouteLibrary = &invalid
+			next.Routes = []panel.RouteRule{{ID: 7, Action: "block", Match: []string{"geoip:not-in-this-release"}}}
+			restart.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncConfig, Config: model.NodeSpecFromPanel(&next)})
+			select {
+			case result := <-restart.routeDownloads:
+				restart.finishRouteDownload(ctx, result)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			report := restart.buildMetrics(monitor.Status{})
+			if report["route_library_status"] != "error" || report["route_library_revision"] != "revision-4" || report["route_library_update_id"] != invalid.ManualUpdateID {
+				t.Fatalf("invalid rule acknowledgement: %v", report)
+			}
+			check("192.0.2.77", true)
+			check("192.0.2.99", false)
 		})
 	}
 }

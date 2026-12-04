@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/panel"
 	r "github.com/xtls/xray-core/app/router"
@@ -43,7 +44,7 @@ var httpClient = &http.Client{Transport: &http.Transport{
 	ForceAttemptHTTP2:     true,
 }}
 
-func verified(ctx context.Context, dir, location, digest string, limit int64, timeout time.Duration) ([]byte, error) {
+func verified(ctx context.Context, dir, legacyDir, location, digest string, limit int64, timeout time.Duration) ([]byte, error) {
 	sum, err := hex.DecodeString(digest)
 	if err != nil || len(sum) != sha256.Size {
 		return nil, fmt.Errorf("invalid SHA-256 digest")
@@ -60,13 +61,50 @@ func verified(ctx context.Context, dir, location, digest string, limit int64, ti
 		}
 		return b, nil
 	}
-	fromCache := func() ([]byte, error) {
-		f, err := os.Open(filename)
+	readFile := func(name string) ([]byte, error) {
+		f, err := os.Open(name)
 		if err != nil {
 			return nil, err
 		}
 		defer f.Close()
 		return read(f)
+	}
+	save := func(b []byte) error {
+		if err := os.MkdirAll(dir, 0750); err != nil {
+			return err
+		}
+		f, err := os.CreateTemp(dir, ".download-")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(f.Name())
+		_, werr := f.Write(b)
+		cerr := f.Close()
+		if werr != nil {
+			return werr
+		}
+		if cerr != nil {
+			return cerr
+		}
+		if err = os.Rename(f.Name(), filename); err != nil {
+			return err
+		}
+		return nil
+	}
+	fromCache := func() ([]byte, error) {
+		b, err := readFile(filename)
+		if err == nil || legacyDir == dir {
+			return b, err
+		}
+		old, legacyErr := readFile(filepath.Join(legacyDir, hex.EncodeToString(sum)))
+		if legacyErr != nil {
+			return nil, err
+		}
+		// A read-only upgrade can still run its verified local last-good rules.
+		if err := save(old); err != nil && timeout != 0 {
+			return nil, err
+		}
+		return old, nil
 	}
 	if timeout == 0 {
 		return fromCache()
@@ -99,26 +137,7 @@ func verified(ctx context.Context, dir, location, digest string, limit int64, ti
 			}
 			return nil, err
 		}
-		if err := os.MkdirAll(dir, 0750); err != nil {
-			return nil, err
-		}
-		f, err := os.CreateTemp(dir, ".download-")
-		if err != nil {
-			return nil, err
-		}
-		defer os.Remove(f.Name())
-		_, werr := f.Write(b)
-		cerr := f.Close()
-		if werr != nil {
-			return nil, werr
-		}
-		if cerr != nil {
-			return nil, cerr
-		}
-		if err = os.Rename(f.Name(), filename); err != nil {
-			return nil, err
-		}
-		return b, nil
+		return b, save(b)
 	})
 	if err != nil {
 		return nil, err
@@ -126,8 +145,12 @@ func verified(ctx context.Context, dir, location, digest string, limit int64, ti
 	return value.([]byte), nil
 }
 
-func loadAssets(ctx context.Context, base string, ref *panel.RouteLibrary, cachedOnly bool) (Manifest, map[string][]byte, error) {
+func loadAssets(ctx context.Context, cfg config.KernelConfig, ref *panel.RouteLibrary, cachedOnly bool) (Manifest, map[string][]byte, error) {
 	var m Manifest
+	base := cfg.ConfigDir
+	if ref.Manual && cfg.RouteCacheDir != "" {
+		base = cfg.RouteCacheDir
+	}
 	if base == "" {
 		return m, nil, fmt.Errorf("missing route library cache directory")
 	}
@@ -136,11 +159,12 @@ func loadAssets(ctx context.Context, base string, ref *panel.RouteLibrary, cache
 		return m, nil, fmt.Errorf("invalid route_library descriptor")
 	}
 	dir := filepath.Join(base, "route-library")
+	legacyDir := filepath.Join(cfg.ConfigDir, "route-library")
 	manifestBudget, assetBudget := manifestTimeout, assetTimeout
 	if cachedOnly {
 		manifestBudget, assetBudget = 0, 0
 	}
-	manifest, err := verified(ctx, dir, u.String(), ref.ManifestSHA256, 4<<20, manifestBudget)
+	manifest, err := verified(ctx, dir, legacyDir, u.String(), ref.ManifestSHA256, 4<<20, manifestBudget)
 	if err != nil {
 		return m, nil, fmt.Errorf("manifest: %w", err)
 	}
@@ -157,7 +181,7 @@ func loadAssets(ctx context.Context, base string, ref *panel.RouteLibrary, cache
 		if err != nil || rel.IsAbs() || rel.Host != "" || rel.RawQuery != "" || rel.Fragment != "" || rel.Path == "" || path.Clean(rel.Path) != rel.Path || strings.HasPrefix(rel.Path, "/") || strings.HasPrefix(rel.Path, "..") || strings.Contains(rel.Path, "\\") {
 			return m, nil, fmt.Errorf("invalid manifest %s path", kind)
 		}
-		b, err := verified(ctx, dir, u.ResolveReference(rel).String(), file.SHA256, 96<<20, assetBudget)
+		b, err := verified(ctx, dir, legacyDir, u.ResolveReference(rel).String(), file.SHA256, 96<<20, assetBudget)
 		if err != nil {
 			return m, nil, fmt.Errorf("%s: %w", kind, err)
 		}
@@ -167,23 +191,26 @@ func loadAssets(ctx context.Context, base string, ref *panel.RouteLibrary, cache
 }
 
 // Prefetch verifies and caches the files without changing the running rules.
-func Prefetch(ctx context.Context, base string, ref *panel.RouteLibrary) error {
-	_, _, err := loadAssets(ctx, base, ref, false)
+func Prefetch(ctx context.Context, cfg config.KernelConfig, ref *panel.RouteLibrary) error {
+	if ref.Manual {
+		return manualPrefetch(ctx, cfg, ref)
+	}
+	_, _, err := loadAssets(ctx, cfg, ref, false)
 	return err
 }
 
 // CheckCached validates the last applied snapshot without attempting a download.
-func CheckCached(base string, ref *panel.RouteLibrary) error {
-	_, _, err := loadAssets(context.Background(), base, ref, true)
+func CheckCached(cfg config.KernelConfig, ref *panel.RouteLibrary) error {
+	_, _, err := loadAssets(context.Background(), cfg, ref, true)
 	return err
 }
 
 // Prepare builds a private candidate without mutating the control-plane snapshot.
-func Prepare(base string, n *model.NodeSpec) (*model.NodeSpec, error) {
+func Prepare(cfg config.KernelConfig, n *model.NodeSpec) (*model.NodeSpec, error) {
 	if n.RouteLibrary == nil {
 		return n, nil
 	}
-	m, files, err := loadAssets(context.Background(), base, n.RouteLibrary, false)
+	m, files, err := loadAssets(context.Background(), cfg, n.RouteLibrary, n.RouteLibrary.Manual)
 	if err != nil {
 		return nil, err
 	}
